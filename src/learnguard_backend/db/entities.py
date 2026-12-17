@@ -27,6 +27,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP
@@ -725,3 +726,63 @@ class DemoClock(Base):
     __tablename__ = "demo_clock"
     id: Mapped[int] = mapped_column(INTEGER, CheckConstraint("id = 1"), primary_key=True)
     offset_days: Mapped[int] = mapped_column(INTEGER, CheckConstraint("offset_days >= 0"), nullable=False)
+
+
+class StreamDailyStats(Base):
+    """One simulated day of the live stream; written by the stream service."""
+    __tablename__ = "stream_daily_stats"
+    sim_day: Mapped[int] = mapped_column(INTEGER, primary_key=True, autoincrement=False)
+    sim_week: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    events: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    clicks: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    active_students: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+
+class StreamWeeklyRun(Base):
+    """One weekly scoring run of the stream; written by the stream service."""
+    __tablename__ = "stream_weekly_runs"
+    id: Mapped[int] = mapped_column(INTEGER, primary_key=True)
+    cutoff_day: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    sim_week: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), CheckConstraint("status IN ('ok', 'quarantined', 'failed')"), nullable=False)
+    scored: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default="0")
+    risk_up: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default="0")
+    risk_down: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default="0")
+    drift_decision: Mapped[str | None] = mapped_column(Text)
+    max_psi: Mapped[float | None] = mapped_column(DOUBLE_PRECISION)
+    finished_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+
+class StreamCommand(Base):
+    """An admin request the stream service picks up; at most one is open."""
+    __tablename__ = "stream_commands"
+    __table_args__ = (
+        Index("uq_stream_command_open", text("(status IS NOT NULL)"), unique=True,
+              postgresql_where=text("status IN ('pending', 'running')"),
+              sqlite_where=text("status IN ('pending', 'running')")),
+    )
+    id: Mapped[int] = mapped_column(INTEGER, primary_key=True)
+    action: Mapped[str] = mapped_column(
+        String(16), CheckConstraint("action IN ('next_week', 'rescore', 'restore')"), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(8), CheckConstraint("status IN ('pending', 'running', 'done', 'failed')"),
+        nullable=False)
+    requested_by: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    message: Mapped[str | None] = mapped_column(Text)
+
+
+class StreamStatus(Base):
+    """Single row: the stream's simulated day and heartbeat."""
+    __tablename__ = "stream_status"
+    id: Mapped[int] = mapped_column(
+        INTEGER, CheckConstraint("id = 1"), primary_key=True, autoincrement=False)
+    current_day: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    heartbeat_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now())

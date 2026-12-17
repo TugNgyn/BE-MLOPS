@@ -96,7 +96,11 @@ class RescoringTests(unittest.TestCase):
 
     def test_cutoff_and_rate_limit(self):
         with self.factory.begin() as s: s.get(MLPrediction, KEY).cutoff_day = 41
-        self.assert_status(409, lambda: self.service.preview(KEY, self.actor))
+        with self.assertRaises(HTTPException) as error:
+            self.service.preview(KEY, self.actor)
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(error.exception.detail['code'], 'rescore_requires_day_27_and_threshold')
+        self.assertIn('ngày 27', error.exception.detail['message'])
         with self.factory.begin() as s: s.get(MLPrediction, KEY).cutoff_day = 27
         for _ in range(5): self.service.preview(KEY, self.actor)
         self.assert_status(429, lambda: self.service.preview(KEY, self.actor))

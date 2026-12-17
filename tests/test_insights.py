@@ -88,17 +88,16 @@ class TrajectoryTests(InsightsCase):
         body = self.advisor.get(PATH1 + "/trajectory").json()
         return body["trend"]
 
-    def test_gaps_stay_gaps_and_trend_needs_two_scored_points(self):
+    def test_only_stored_points_and_trend_needs_two_scored_points(self):
         self.point(K1, 13, 0.4)
         self.point(K1, 41, None, status="insufficient_data")
         response = self.advisor.get(PATH1 + "/trajectory")
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
-        self.assertEqual([p["cutoff_day"] for p in body["points"]], [13, 27, 41, 55])
-        self.assertEqual([p["week"] for p in body["points"]], [2, 4, 6, 8])
+        self.assertEqual([p["cutoff_day"] for p in body["points"]], [13, 41])
+        self.assertEqual([p["week"] for p in body["points"]], [2, 6])
         self.assertEqual([p["risk_level"] for p in body["points"]],
-                         ["Trung bình", "Cần xem xét thủ công", "Cần xem xét thủ công", "Cần xem xét thủ công"])
-        self.assertEqual(body["points"][1]["status"], "not_available")
+                         ["Trung bình", "Cần xem xét thủ công"])
         self.assertEqual(body["trend"], "unknown")
         self.assertEqual(self.audits("trajectory_read"), 1)
 
@@ -111,9 +110,35 @@ class TrajectoryTests(InsightsCase):
         self.point(K1, 55, 0.2)
         self.assertEqual(self.trend(), "falling")
 
+    def test_weekly_points_are_all_returned_and_trend_uses_the_latest_two(self):
+        days = [13, 27, 34, 41, 48, 55]
+        for day, risk in zip(reversed(days), (0.7, 0.5, 0.5, 0.5, 0.5, 0.4)):  # newest first
+            self.point(K1, day, risk)
+        body = self.advisor.get(PATH1 + "/trajectory").json()
+        self.assertEqual([p["cutoff_day"] for p in body["points"]], days)
+        self.assertEqual([p["week"] for p in body["points"]], [2, 4, 5, 6, 7, 8])
+        self.assertEqual(body["trend"], "rising")
+
     def test_unknown_student_is_forbidden(self):
         response = self.advisor.get("/predictions/BBB/2014B/ffffffffffffffff/trajectory")
         self.assertEqual(response.status_code, 403)
+
+
+class DailyCutoffReadTests(InsightsCase):
+    def test_reads_work_when_predictions_have_different_cutoff_days(self):
+        for number, day in ((1, 13), (2, 34), (3, 55)):
+            self.prediction(_key(number), 0.8)
+            with self.factory.begin() as session:
+                row = session.get(MLPrediction, _key(number))
+                row.cutoff_day = day
+                row.features_json = '{"n_clicks_before_cutoff": 0, "click_trend_w3_w4": -5, "n_clicks_last_14d": 0}'
+        body = self.advisor.get("/priority-list").json()
+        self.assertEqual({item["cutoff_day"] for item in body["items"]}, {13, 34, 55})
+        for path in ("/predictions", "/predictions/stats",
+                     "/predictions/BBB/2014B/0000000000000003"):
+            response = self.advisor.get(path)
+            self.assertEqual(response.status_code, 200, f"{path}: {response.text}")
+        self.assertEqual(len(self.advisor.get("/predictions").json()["items"]), 3)
 
 
 class PriorityListTests(InsightsCase):

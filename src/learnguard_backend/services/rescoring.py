@@ -133,7 +133,6 @@ class RescoringService:
             MLPrediction.student_key == key[2])
 
     def preview(self, key, actor):
-        stamp = self.stamp()
         now = datetime.now(timezone.utc)
         with self.factory() as session:
             count = session.scalar(select(func.count()).select_from(PredictionRescore).where(
@@ -146,7 +145,12 @@ class RescoringService:
                 raise HTTPException(404, 'prediction_not_found')
             before = _record(row)
         if before['cutoff_day'] != 27 or before['threshold'] is None:
-            raise HTTPException(409, 'rescore_requires_day_27_and_threshold')
+            raise HTTPException(409, {
+                'code': 'rescore_requires_day_27_and_threshold',
+                'message': 'Chỉ chấm lại thủ công được hồ sơ chốt số liệu ở ngày 27 và có ngưỡng. '
+                           'Hồ sơ này được cập nhật theo luồng dữ liệu hằng tuần.',
+            })
+        stamp = self.stamp()
         output = self.infer(before)
         if self.stamp() != stamp:
             raise HTTPException(409, 'rescore_artifacts_changed')
