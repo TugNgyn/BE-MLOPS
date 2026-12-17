@@ -88,6 +88,8 @@ class MLPrediction(Base):
     __table_args__ = (
         Index("ml_predictions_status_idx", "status"),
         Index("ml_predictions_model_version_idx", "model_version"),
+        Index("ix_ml_predictions_student", "student_key"),
+        Index("ix_ml_predictions_pres_status", "code_presentation", "status", "risk_score"),
     )
 
     code_module: Mapped[str] = mapped_column(String(8), primary_key=True)
@@ -249,6 +251,7 @@ class AuditLog(Base):
     __table_args__ = (
         Index("idx_audit_entity", "entity", "entity_id"),
         Index("idx_audit_user", "user_id", "at"),
+        Index("ix_audit_logs_at", "at"),
     )
 
     log_id: Mapped[int] = mapped_column(
@@ -459,7 +462,10 @@ class AssignmentSettings(Base):
 class AdvisorAssignment(Base):
     """Current advisor responsible for a student profile."""
     __tablename__ = "advisor_assignments"
-    __table_args__ = (Index("ix_assignments_advisor", "advisor_id"),)
+    __table_args__ = (
+        Index("ix_assignments_advisor", "advisor_id"),
+        Index("ix_assignments_student", "student_key"),
+    )
     code_module: Mapped[str] = mapped_column(String(8), primary_key=True)
     code_presentation: Mapped[str] = mapped_column(String(8), primary_key=True)
     student_key: Mapped[str] = mapped_column(String(16), primary_key=True)
@@ -474,6 +480,8 @@ class Intervention(Base):
     __table_args__ = (
         Index("ix_interventions_profile", "code_module", "code_presentation", "student_key", "created_at"),
         Index("ix_interventions_follow_up", "advisor_id", "follow_up_date"),
+        Index("ix_interventions_student_key", "student_key"),
+        Index("ix_interventions_owner_status_followup", "owner_id", "status", "follow_up_date"),
     )
     intervention_id: Mapped[int] = mapped_column(
         BIGINT().with_variant(INTEGER, "sqlite"), primary_key=True, autoincrement=True
@@ -547,6 +555,9 @@ class PredictionAssessment(Base):
 class MLRiskTrajectory(Base):
     """Per-cutoff scores published by the ML batch job; the API only reads them."""
     __tablename__ = "ml_risk_trajectory"
+    __table_args__ = (
+        Index("ix_ml_risk_trajectory_student_cutoff", "student_key", "cutoff_day"),
+    )
     code_module: Mapped[str] = mapped_column(String(8), primary_key=True)
     code_presentation: Mapped[str] = mapped_column(String(8), primary_key=True)
     student_key: Mapped[str] = mapped_column(String(16), primary_key=True)
@@ -647,6 +658,7 @@ class WorkItem(Base):
         Index("uq_work_item_open_person", "person_key", unique=True,
               postgresql_where=text("done_kind IS NULL"), sqlite_where=text("done_kind IS NULL")),
         Index("ix_work_item_advisor", "advisor_id", "board_column"),
+        Index("ix_work_item_advisor_done", "advisor_id", "done_kind", "done_day"),
         CheckConstraint(_sql_in("board_column", BOARD_COLUMNS), name="ck_work_item_column"),
         CheckConstraint("priority IS NULL OR priority IN ('P1', 'P2')", name="ck_work_item_priority"),
         CheckConstraint(_sql_in("source", BOARD_SOURCES), name="ck_work_item_source"),

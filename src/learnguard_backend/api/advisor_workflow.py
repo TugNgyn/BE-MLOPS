@@ -719,20 +719,31 @@ def register_advisor_workflow(
             page = SQLMLPredictionRepository(factory()).list(
                 status=status, code_module=code_module, code_presentation=code_presentation,
                 order_by=order or order_by, limit=MAX_EXPORT_ROWS, assigned_to=assigned_to,
-                term=advisor_term(actor, current_presentation),
+                term=advisor_term(actor, current_presentation), include_payload=False,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if page.total > MAX_EXPORT_ROWS:
             raise _error(400, "EXPORT_TOO_LARGE", "Danh sách quá lớn. Vui lòng lọc bớt trước khi xuất.")
+        student_keys = {item.student_key for item in page.items}
         with factory().begin() as session:
-            advisors = {
-                (row.code_module, row.code_presentation, row.student_key): name
-                for row, name in session.execute(
-                    select(AdvisorAssignment, User.full_name)
-                    .join(User, User.user_id == AdvisorAssignment.advisor_id)
-                )
-            }
+            advisors = (
+                {
+                    (code_module_, code_pres_, student_key_): name
+                    for code_module_, code_pres_, student_key_, name in session.execute(
+                        select(
+                            AdvisorAssignment.code_module,
+                            AdvisorAssignment.code_presentation,
+                            AdvisorAssignment.student_key,
+                            User.full_name,
+                        )
+                        .join(User, User.user_id == AdvisorAssignment.advisor_id)
+                        .where(AdvisorAssignment.student_key.in_(student_keys))
+                    )
+                }
+                if student_keys
+                else {}
+            )
             _audit(session, actor, "prediction_export", "ml_prediction", None, {
                 "status": status, "code_module": code_module,
                 "code_presentation": code_presentation, "assigned": assigned,

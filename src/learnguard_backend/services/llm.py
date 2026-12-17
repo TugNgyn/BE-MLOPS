@@ -1,7 +1,9 @@
 """Provider-agnostic chat completions powered by LiteLLM."""
 
+import asyncio
 import logging
 import math
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -9,6 +11,7 @@ from importlib import import_module
 from numbers import Real
 from time import perf_counter
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from learnguard_backend.settings import BackendSettings
 
@@ -21,6 +24,17 @@ class LLMConfigurationError(ValueError):
 
 class LLMResponseError(RuntimeError):
     """Raised when a provider returns an unusable completion response."""
+
+
+class LLMQueueTimeoutError(LLMResponseError):
+    """Raised when waiting for a concurrent LLM call slot times out."""
+
+
+_DEFAULT_MAX_CONCURRENT_CALLS = 8
+_DEFAULT_QUEUE_TIMEOUT_SECONDS = 2.0
+_GLOBAL_SYNC_SEMAPHORE = threading.BoundedSemaphore(_DEFAULT_MAX_CONCURRENT_CALLS)
+_GLOBAL_ASYNC_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+_ASYNC_SEMAPHORES_LOCK = threading.Lock()
 
 
 class LLMFailoverError(RuntimeError):
@@ -90,6 +104,10 @@ class LiteLLMClient:
         fallback_api_key: str | None = None,
         fallback_api_base: str | None = None,
         fallback_timeout_seconds: float = 120.0,
+        max_concurrent_calls: int | None = None,
+        queue_timeout_seconds: float = _DEFAULT_QUEUE_TIMEOUT_SECONDS,
+        _sync_semaphore: threading.BoundedSemaphore | None = None,
+        _async_semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None,
     ) -> None:
         if not model.strip():
             raise LLMConfigurationError("An LLM model must be configured.")
@@ -140,6 +158,18 @@ class LiteLLMClient:
             or reasoning_token_reserve < 0
         ):
             raise LLMConfigurationError("LLM reasoning token reserve must be a non-negative integer.")
+        if max_concurrent_calls is not None and (
+            isinstance(max_concurrent_calls, bool)
+            or not isinstance(max_concurrent_calls, int)
+            or max_concurrent_calls <= 0
+        ):
+            raise LLMConfigurationError("LLM max_concurrent_calls must be a positive integer.")
+        if (
+            isinstance(queue_timeout_seconds, bool)
+            or not math.isfinite(queue_timeout_seconds)
+            or queue_timeout_seconds < 0
+        ):
+            raise LLMConfigurationError("LLM queue_timeout_seconds must be non-negative.")
 
         self.model = model.strip()
         self.api_key = api_key
@@ -150,6 +180,24 @@ class LiteLLMClient:
         self.max_output_tokens = max_output_tokens
         self.reasoning_effort = reasoning_effort
         self.reasoning_token_reserve = reasoning_token_reserve
+        self.max_concurrent_calls = (
+            max_concurrent_calls if max_concurrent_calls is not None else _DEFAULT_MAX_CONCURRENT_CALLS
+        )
+        self.queue_timeout_seconds = float(queue_timeout_seconds)
+        self._sync_semaphore = (
+            _sync_semaphore
+            if _sync_semaphore is not None
+            else (
+                threading.BoundedSemaphore(max_concurrent_calls)
+                if max_concurrent_calls is not None
+                else _GLOBAL_SYNC_SEMAPHORE
+            )
+        )
+        self._async_semaphores = (
+            _async_semaphores
+            if _async_semaphores is not None
+            else (WeakKeyDictionary() if max_concurrent_calls is not None else _GLOBAL_ASYNC_SEMAPHORES)
+        )
         resolved_fallback_api_key = fallback_api_key or api_key
         self.fallback_client = (
             LiteLLMClient(
@@ -199,6 +247,10 @@ class LiteLLMClient:
             fallback_api_key=self.fallback_client.api_key if self.fallback_client else None,
             fallback_api_base=self.fallback_client.api_base if self.fallback_client else None,
             fallback_timeout_seconds=self.fallback_client.timeout_seconds if self.fallback_client else 120.0,
+            max_concurrent_calls=self.max_concurrent_calls,
+            queue_timeout_seconds=self.queue_timeout_seconds,
+            _sync_semaphore=self._sync_semaphore,
+            _async_semaphores=self._async_semaphores,
         )
 
     def with_response_budget(self, response_tokens: int) -> "LiteLLMClient":
@@ -211,6 +263,15 @@ class LiteLLMClient:
     @classmethod
     def from_environment(cls) -> "LiteLLMClient":
         return cls.from_settings(BackendSettings.from_environment())
+
+    def _get_async_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        with _ASYNC_SEMAPHORES_LOCK:
+            semaphore = self._async_semaphores.get(loop)
+            if semaphore is None:
+                semaphore = asyncio.Semaphore(self.max_concurrent_calls)
+                self._async_semaphores[loop] = semaphore
+            return semaphore
 
     def complete(
         self,
@@ -228,37 +289,50 @@ class LiteLLMClient:
         litellm = import_module("litellm")
         self._validate_input_tokens(litellm, messages)
 
-        try:
-            return self._complete_with(litellm, messages, request_options)
-        except Exception as primary_error:
+        if not self._sync_semaphore.acquire(timeout=self.queue_timeout_seconds):
             logger.warning(
-                "[LLM PRIMARY ERROR] Model '%s' failed: %s",
+                "[LLM QUEUE TIMEOUT] Model '%s' timed out after %.2fs waiting for a concurrency slot",
                 self.model,
-                type(primary_error).__name__,
+                self.queue_timeout_seconds,
             )
-            if self.fallback_client is None:
-                raise
+            raise LLMQueueTimeoutError(
+                f"Timed out after {self.queue_timeout_seconds:.2f}s waiting for an LLM concurrency slot."
+            )
+
+        try:
             try:
-                logger.info(
-                    "[LLM FALLBACK] Switching to fallback model '%s'...",
-                    self.fallback_client.model,
-                )
-                self.fallback_client._validate_input_tokens(litellm, messages)
-                return self.fallback_client._complete_with(
-                    litellm, messages, request_options
-                )
-            except Exception as fallback_error:
-                logger.error(
-                    "[LLM FALLBACK ERROR] Fallback model '%s' also failed: %s",
-                    self.fallback_client.model,
-                    type(fallback_error).__name__,
-                )
-                raise LLMFailoverError(
+                return self._complete_with(litellm, messages, request_options)
+            except Exception as primary_error:
+                logger.warning(
+                    "[LLM PRIMARY ERROR] Model '%s' failed: %s",
                     self.model,
-                    self.fallback_client.model,
-                    primary_error,
-                    fallback_error,
-                ) from fallback_error
+                    type(primary_error).__name__,
+                )
+                if self.fallback_client is None:
+                    raise
+                try:
+                    logger.info(
+                        "[LLM FALLBACK] Switching to fallback model '%s'...",
+                        self.fallback_client.model,
+                    )
+                    self.fallback_client._validate_input_tokens(litellm, messages)
+                    return self.fallback_client._complete_with(
+                        litellm, messages, request_options
+                    )
+                except Exception as fallback_error:
+                    logger.error(
+                        "[LLM FALLBACK ERROR] Fallback model '%s' also failed: %s",
+                        self.fallback_client.model,
+                        type(fallback_error).__name__,
+                    )
+                    raise LLMFailoverError(
+                        self.model,
+                        self.fallback_client.model,
+                        primary_error,
+                        fallback_error,
+                    ) from fallback_error
+        finally:
+            self._sync_semaphore.release()
 
     async def acomplete(
         self,
@@ -275,37 +349,53 @@ class LiteLLMClient:
         litellm = import_module("litellm")
         self._validate_input_tokens(litellm, messages)
 
+        semaphore = self._get_async_semaphore()
         try:
-            return await self._acomplete_with(litellm, messages, request_options)
-        except Exception as primary_error:
+            await asyncio.wait_for(semaphore.acquire(), timeout=self.queue_timeout_seconds)
+        except TimeoutError as exc:
             logger.warning(
-                "[LLM ASYNC ERROR] Model '%s' failed: %s",
+                "[LLM ASYNC QUEUE TIMEOUT] Model '%s' timed out after %.2fs waiting for a concurrency slot",
                 self.model,
-                type(primary_error).__name__,
+                self.queue_timeout_seconds,
             )
-            if self.fallback_client is None:
-                raise
+            raise LLMQueueTimeoutError(
+                f"Timed out after {self.queue_timeout_seconds:.2f}s waiting for an LLM concurrency slot."
+            ) from exc
+
+        try:
             try:
-                logger.info(
-                    "[LLM ASYNC FALLBACK] Switching to fallback model '%s'...",
-                    self.fallback_client.model,
-                )
-                self.fallback_client._validate_input_tokens(litellm, messages)
-                return await self.fallback_client._acomplete_with(
-                    litellm, messages, request_options
-                )
-            except Exception as fallback_error:
-                logger.error(
-                    "[LLM ASYNC FALLBACK ERROR] Fallback model '%s' also failed: %s",
-                    self.fallback_client.model,
-                    type(fallback_error).__name__,
-                )
-                raise LLMFailoverError(
+                return await self._acomplete_with(litellm, messages, request_options)
+            except Exception as primary_error:
+                logger.warning(
+                    "[LLM ASYNC ERROR] Model '%s' failed: %s",
                     self.model,
-                    self.fallback_client.model,
-                    primary_error,
-                    fallback_error,
-                ) from fallback_error
+                    type(primary_error).__name__,
+                )
+                if self.fallback_client is None:
+                    raise
+                try:
+                    logger.info(
+                        "[LLM ASYNC FALLBACK] Switching to fallback model '%s'...",
+                        self.fallback_client.model,
+                    )
+                    self.fallback_client._validate_input_tokens(litellm, messages)
+                    return await self.fallback_client._acomplete_with(
+                        litellm, messages, request_options
+                    )
+                except Exception as fallback_error:
+                    logger.error(
+                        "[LLM ASYNC FALLBACK ERROR] Fallback model '%s' also failed: %s",
+                        self.fallback_client.model,
+                        type(fallback_error).__name__,
+                    )
+                    raise LLMFailoverError(
+                        self.model,
+                        self.fallback_client.model,
+                        primary_error,
+                        fallback_error,
+                    ) from fallback_error
+        finally:
+            semaphore.release()
 
     def _complete_with(
         self,

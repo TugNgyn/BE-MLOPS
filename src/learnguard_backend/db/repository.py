@@ -12,7 +12,7 @@ from typing import Protocol, cast
 
 from sqlalchemy import Select, case, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, defer, sessionmaker
 
 from learnguard_backend.db.entities import (
     PREDICTION_STATUSES,
@@ -90,6 +90,7 @@ class MLPredictionRepository(Protocol):
         offset: int = 0,
         assigned_to: int | None = None,
         term: str | None = None,
+        include_payload: bool = True,
     ) -> PredictionPage: ...
 
     def stats(
@@ -128,7 +129,7 @@ class SQLMLPredictionRepository:
         self._session_factory = session_factory
 
     @staticmethod
-    def _to_record(row: MLPrediction) -> MLPredictionRecord:
+    def _to_record(row: MLPrediction, *, include_payload: bool = True) -> MLPredictionRecord:
         return MLPredictionRecord(
             code_module=row.code_module,
             code_presentation=row.code_presentation,
@@ -143,8 +144,8 @@ class SQLMLPredictionRepository:
             model_version=row.model_version,
             snapshot_version=row.snapshot_version,
             cutoff_day=row.cutoff_day,
-            top_signals_json=row.top_signals_json,
-            features_json=row.features_json,
+            top_signals_json=row.top_signals_json if include_payload else None,
+            features_json=row.features_json if include_payload else None,
             run_id=row.run_id,
             scored_at=row.scored_at,
         )
@@ -182,6 +183,7 @@ class SQLMLPredictionRepository:
         offset: int = 0,
         assigned_to: int | None = None,
         term: str | None = None,
+        include_payload: bool = True,
     ) -> PredictionPage:
         """``term`` is a mandatory presentation limit on top of the caller's filters."""
         if status is not None and status not in PREDICTION_STATUSES:
@@ -194,22 +196,27 @@ class SQLMLPredictionRepository:
             raise ValueError("limit must be >= 1 and offset must be >= 0")
 
         column = _ORDER_COLUMNS[order_by]
-        statement = select(MLPrediction)
+        filters = []
         if status is not None:
-            statement = statement.where(MLPrediction.status == status)
+            filters.append(MLPrediction.status == status)
         if code_module is not None:
-            statement = statement.where(MLPrediction.code_module == code_module)
+            filters.append(MLPrediction.code_module == code_module)
         if code_presentation is not None:
-            statement = statement.where(
-                MLPrediction.code_presentation == code_presentation
-            )
+            filters.append(MLPrediction.code_presentation == code_presentation)
         if student_key is not None:
-            statement = statement.where(MLPrediction.student_key == student_key)
+            filters.append(MLPrediction.student_key == student_key)
         if assigned_to is not None:
-            statement = statement.where(assigned_condition(assigned_to))
+            filters.append(assigned_condition(assigned_to))
         if term is not None:
-            statement = statement.where(MLPrediction.code_presentation == term)
-        count_statement = select(func.count()).select_from(statement.subquery())
+            filters.append(MLPrediction.code_presentation == term)
+
+        statement = select(MLPrediction).where(*filters)
+        if not include_payload:
+            statement = statement.options(
+                defer(MLPrediction.top_signals_json),
+                defer(MLPrediction.features_json),
+            )
+        count_statement = select(func.count()).select_from(MLPrediction).where(*filters)
 
         # Tiered trust ranking cho risk_score: scored (điểm có bằng chứng
         # SHAP thật) trước, rồi manual_review (uncertainty cao), cuối cùng
@@ -235,7 +242,7 @@ class SQLMLPredictionRepository:
             total = session.execute(count_statement).scalar_one()
             rows: Sequence[MLPrediction] = session.execute(statement).scalars().all()
             return PredictionPage(
-                items=[self._to_record(row) for row in rows],
+                items=[self._to_record(row, include_payload=include_payload) for row in rows],
                 total=total,
                 limit=limit,
                 offset=offset,

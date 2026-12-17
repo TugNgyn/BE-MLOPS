@@ -3,14 +3,27 @@ import csv
 from copy import deepcopy
 import math
 import mmap
+import threading
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from learnguard_backend.services.student_activity import (
     _iter_csv, _parse_int, _presentation_block,
 )
 
 FILES = ('studentRegistration.csv', 'studentVle.csv', 'assessments.csv', 'studentAssessment.csv')
+_LOCK_GUARD = threading.Lock()
+_KEY_LOCKS: dict[tuple[Any, ...], threading.Lock] = {}
+
+
+def _lock_for(key: tuple[Any, ...]) -> threading.Lock:
+    with _LOCK_GUARD:
+        lock = _KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _KEY_LOCKS[key] = lock
+        return lock
 
 
 class ClassNotFound(ValueError):
@@ -43,7 +56,9 @@ def build_class_statistics(data_dir: Path, module: str, presentation: str, cutof
         raise ValueError('cutoff_day must be between 0 and 27')
     # Source replacement invalidates the cached aggregates without restarting the API.
     signature = tuple((name, (data_dir / name).stat().st_mtime_ns, (data_dir / name).stat().st_size) for name in FILES)
-    return deepcopy(_cached_statistics(str(data_dir.resolve()), module, presentation, cutoff, signature))
+    folder = str(data_dir.resolve())
+    with _lock_for((folder, module, presentation, cutoff, signature)):
+        return deepcopy(_cached_statistics(folder, module, presentation, cutoff, signature))
 
 
 @lru_cache(maxsize=32)

@@ -13,6 +13,7 @@ from learnguard_backend.services.llm import (
     LiteLLMClient,
     LLMConfigurationError,
     LLMFailoverError,
+    LLMQueueTimeoutError,
     LLMResponseError,
     LLMService,
     get_llm_service,
@@ -269,6 +270,69 @@ class LiteLLMClientTests(unittest.TestCase):
 
         provider.completion.assert_not_called()
 
+    def test_queue_timeout_error_subclasses_llm_response_error(self) -> None:
+        self.assertTrue(issubclass(LLMQueueTimeoutError, LLMResponseError))
+        self.assertTrue(issubclass(LLMQueueTimeoutError, RuntimeError))
+
+    def test_concurrency_configuration_validation(self) -> None:
+        for bad_max in (0, -1, True):
+            with self.assertRaises(LLMConfigurationError):
+                LiteLLMClient("openai/gpt-4o-mini", max_concurrent_calls=bad_max)
+        for bad_timeout in (-0.1, float("nan"), float("inf"), True):
+            with self.assertRaises(LLMConfigurationError):
+                LiteLLMClient("openai/gpt-4o-mini", queue_timeout_seconds=bad_timeout)
+
+    def test_complete_bounds_concurrency_and_raises_queue_timeout(self) -> None:
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+        call_count = 0
+        lock = threading.Lock()
+
+        def slow_completion(**_kwargs):
+            nonlocal call_count
+            with lock:
+                call_count += 1
+            entered.set()
+            release.wait(timeout=2.0)
+            return self.response
+
+        provider = SimpleNamespace(
+            completion=slow_completion,
+            token_counter=unittest.mock.Mock(return_value=4),
+        )
+        client = LiteLLMClient(
+            "openai/gpt-4o-mini",
+            max_concurrent_calls=1,
+            queue_timeout_seconds=0.05,
+        )
+        clone = client.with_max_tokens(200)
+
+        with patch.dict(sys.modules, {"litellm": provider}):
+            worker_result: list[object] = []
+
+            def run_first() -> None:
+                worker_result.append(client.complete(self.messages))
+
+            thread = threading.Thread(target=run_first)
+            thread.start()
+            self.assertTrue(entered.wait(timeout=1.0))
+
+            try:
+                with self.assertRaises(LLMQueueTimeoutError):
+                    clone.complete(self.messages)
+            finally:
+                release.set()
+                thread.join(timeout=2.0)
+
+            self.assertEqual(len(worker_result), 1)
+            self.assertEqual(call_count, 1)
+            # Slot was released cleanly; a subsequent call succeeds.
+            resumed = clone.complete(self.messages)
+            self.assertEqual(resumed.content, "Hi")
+            self.assertEqual(call_count, 2)
+
 
 class AsyncLiteLLMClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_async_reasoning_effort(self) -> None:
@@ -343,6 +407,42 @@ class AsyncLiteLLMClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.content, "Fallback reply")
         self.assertEqual(result.model, "ollama/qwen2.5:3b")
         self.assertEqual(calls, 2)
+
+    async def test_acomplete_bounds_concurrency_and_raises_queue_timeout(self) -> None:
+        import asyncio
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]), finish_reason="stop")],
+            model="openai/gpt-4o-mini",
+            usage=None,
+            _hidden_params={},
+        )
+
+        async def slow_acompletion(**_kwargs):
+            entered.set()
+            await release.wait()
+            return response
+
+        provider = SimpleNamespace(
+            acompletion=slow_acompletion,
+            token_counter=unittest.mock.Mock(return_value=4),
+        )
+        client = LiteLLMClient(
+            "openai/gpt-4o-mini",
+            max_concurrent_calls=1,
+            queue_timeout_seconds=0.05,
+        )
+        with patch.dict(sys.modules, {"litellm": provider}):
+            task = asyncio.create_task(client.acomplete([{"role": "user", "content": "Hello"}]))
+            await entered.wait()
+            try:
+                with self.assertRaises(LLMQueueTimeoutError):
+                    await client.acomplete([{"role": "user", "content": "Second"}])
+            finally:
+                release.set()
+                await task
 
 
 class LLMServiceTests(unittest.TestCase):

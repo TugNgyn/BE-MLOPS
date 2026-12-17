@@ -266,6 +266,7 @@ def refresh_board(
         recent_done[item.person_key] = item
 
     # 1-2. Create or update items from the fresh signals.
+    created_items: list[tuple[WorkItem, list[str]]] = []
     for person in modules_by_person:
         found = analysis[person]
         existing = open_items.get(person)
@@ -279,11 +280,20 @@ def refresh_board(
                 created_at=_now(), updated_at=_now(),
             )
             session.add(created)
-            session.flush()
-            _event(session, created, None, "created", None, "week", {"reasons": found.codes})
+            created_items.append((created, found.codes))
             open_items[person] = created
             continue
         _update_from_signals(session, existing, found, today)
+    if created_items:
+        session.flush()
+        created_at = _now()
+        session.add_all([
+            WorkItemEvent(
+                work_item_id=created.id, actor_id=None, action="created",
+                from_column=None, to_column="week", detail={"reasons": codes}, at=created_at,
+            )
+            for created, codes in created_items
+        ])
 
     # 3. Snoozed items whose day has come return: P1 to today, the rest to this week.
     for item in open_items.values():

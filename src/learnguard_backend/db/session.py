@@ -26,10 +26,18 @@ def create_session_factory(database_url: str) -> sessionmaker[Session]:
     if url.drivername == "postgresql":
         url = url.set(drivername="postgresql+psycopg")
     connect_args: dict[str, Any] = {}
-    if url.get_backend_name() == "postgresql" and "connect_timeout" not in url.query:
-        # An unreachable server must fail the request (503), not hang it.
-        connect_args["connect_timeout"] = 10
-    engine = create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+    engine_kwargs: dict[str, Any] = {"pool_pre_ping": True, "connect_args": connect_args}
+    if url.get_backend_name() == "postgresql":
+        if "connect_timeout" not in url.query:
+            # An unreachable server must fail the request (503), not hang it.
+            connect_args["connect_timeout"] = 10
+        engine_kwargs.update(
+            pool_size=20,
+            max_overflow=30,
+            pool_timeout=15,
+            pool_recycle=1800,
+        )
+    engine = create_engine(url, **engine_kwargs)
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 

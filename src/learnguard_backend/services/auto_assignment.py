@@ -5,8 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
-from sqlalchemy import Table, insert, select, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy import Table, and_, case, exists, func, insert, literal, or_, select, text, update
+from sqlalchemy.orm import Session, aliased
 
 from learnguard_backend.db.entities import (
     AdvisorAssignment,
@@ -76,10 +76,138 @@ def enrolled_groups(session: Session, current_presentation: str):
 
 
 def unassigned_count(session: Session, current_presentation: str) -> int:
-    assigned = { (a.code_module, a.code_presentation, a.student_key)
-                 for a in session.scalars(select(AdvisorAssignment)) }
-    return sum(not any(key in assigned for key in keys)
-               for keys in enrolled_groups(session, current_presentation).values())
+    sp_aa = aliased(StudentPerson)
+    group_id = case(
+        (StudentPerson.person_key.is_not(None), literal("p:").concat(StudentPerson.person_key)),
+        else_=literal("s:").concat(MLPrediction.student_key),
+    )
+    is_unassigned = or_(
+        and_(
+            StudentPerson.person_key.is_not(None),
+            ~exists(
+                select(1)
+                .select_from(AdvisorAssignment)
+                .join(sp_aa, sp_aa.student_key == AdvisorAssignment.student_key)
+                .where(sp_aa.person_key == StudentPerson.person_key)
+            ),
+        ),
+        and_(
+            StudentPerson.person_key.is_(None),
+            ~exists(
+                select(1)
+                .select_from(AdvisorAssignment)
+                .where(AdvisorAssignment.student_key == MLPrediction.student_key)
+            ),
+        ),
+    )
+    return session.scalar(
+        select(func.count(func.distinct(group_id)))
+        .select_from(MLPrediction)
+        .outerjoin(StudentPerson, StudentPerson.student_key == MLPrediction.student_key)
+        .where(MLPrediction.code_presentation == current_presentation, is_unassigned)
+    ) or 0
+
+
+def _needs_assignment_work(session: Session, current_presentation: str) -> bool:
+    """Fast SQL check whether any enrolled group has an unassigned key or split owners."""
+    missing_current = session.scalar(
+        select(1)
+        .select_from(MLPrediction)
+        .where(
+            MLPrediction.code_presentation == current_presentation,
+            ~exists(
+                select(1)
+                .select_from(AdvisorAssignment)
+                .where(
+                    AdvisorAssignment.code_module == MLPrediction.code_module,
+                    AdvisorAssignment.code_presentation == MLPrediction.code_presentation,
+                    AdvisorAssignment.student_key == MLPrediction.student_key,
+                )
+            ),
+        )
+        .limit(1)
+    )
+    if missing_current is not None:
+        return True
+
+    sp_cur = aliased(StudentPerson)
+    missing_other_for_enrolled_person = session.scalar(
+        select(1)
+        .select_from(MLPrediction)
+        .join(StudentPerson, StudentPerson.student_key == MLPrediction.student_key)
+        .where(
+            MLPrediction.code_presentation != current_presentation,
+            ~exists(
+                select(1)
+                .select_from(AdvisorAssignment)
+                .where(
+                    AdvisorAssignment.code_module == MLPrediction.code_module,
+                    AdvisorAssignment.code_presentation == MLPrediction.code_presentation,
+                    AdvisorAssignment.student_key == MLPrediction.student_key,
+                )
+            ),
+            or_(
+                exists(
+                    select(1)
+                    .select_from(MLPrediction.__table__.alias("mp_cur"))
+                    .join(sp_cur, sp_cur.student_key == text("mp_cur.student_key"))
+                    .where(
+                        text("mp_cur.code_presentation = :pres"),
+                        sp_cur.person_key == StudentPerson.person_key,
+                    )
+                ),
+                exists(
+                    select(1)
+                    .select_from(AdvisorAssignment)
+                    .join(sp_cur, sp_cur.student_key == AdvisorAssignment.student_key)
+                    .where(
+                        AdvisorAssignment.code_presentation == current_presentation,
+                        sp_cur.person_key == StudentPerson.person_key,
+                    )
+                ),
+            ),
+        )
+        .params(pres=current_presentation)
+        .limit(1)
+    )
+    if missing_other_for_enrolled_person is not None:
+        return True
+
+    aa_other = aliased(AdvisorAssignment)
+    sp_other = aliased(StudentPerson)
+    split_person = session.scalar(
+        select(1)
+        .select_from(AdvisorAssignment)
+        .join(StudentPerson, StudentPerson.student_key == AdvisorAssignment.student_key)
+        .join(sp_other, sp_other.person_key == StudentPerson.person_key)
+        .join(aa_other, aa_other.student_key == sp_other.student_key)
+        .where(
+            AdvisorAssignment.advisor_id != aa_other.advisor_id,
+            or_(
+                AdvisorAssignment.code_presentation == current_presentation,
+                aa_other.code_presentation == current_presentation,
+            ),
+        )
+        .limit(1)
+    )
+    if split_person is not None:
+        return True
+
+    split_student = session.scalar(
+        select(1)
+        .select_from(AdvisorAssignment)
+        .join(aa_other, aa_other.student_key == AdvisorAssignment.student_key)
+        .where(
+            AdvisorAssignment.advisor_id != aa_other.advisor_id,
+            ~exists(select(1).select_from(StudentPerson).where(StudentPerson.student_key == AdvisorAssignment.student_key)),
+            or_(
+                AdvisorAssignment.code_presentation == current_presentation,
+                aa_other.code_presentation == current_presentation,
+            ),
+        )
+        .limit(1)
+    )
+    return split_student is not None
 
 
 def assign_unassigned(session: Session, current_presentation: str) -> int:
@@ -89,6 +217,8 @@ def assign_unassigned(session: Session, current_presentation: str) -> int:
     do not count against an advisor's cap.
     """
     lock_assignments(session)
+    if not _needs_assignment_work(session, current_presentation):
+        return 0
     advisors = list(session.scalars(select(User.user_id).where(
         User.role == "advisor", User.active.is_(True)).order_by(User.user_id)))
     groups = enrolled_groups(session, current_presentation)

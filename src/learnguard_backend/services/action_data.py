@@ -6,12 +6,14 @@ estimated: a missing value is left out, and a small class has no median.
 """
 import json
 import math
+import threading
 from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
+from weakref import WeakKeyDictionary
 
-from sqlalchemy import select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
 from learnguard_backend.db.entities import Intervention, MLPrediction, User
@@ -81,10 +83,54 @@ class ClassFacts(dict[str, tuple[float, int]]):
         return left < right and (left + 1 + right) / (2 * len(found)) <= LOW_PERCENTILE
 
 
+_CLASS_MEDIAN_LOCK = threading.Lock()
+_CLASS_MEDIAN_CACHE: WeakKeyDictionary[
+    Any, dict[tuple[str, str, int], tuple[tuple[int, datetime | None, int | None], ClassFacts]]
+] = WeakKeyDictionary()
+
+
 def class_medians(session: Session, rows: list[Any]) -> dict[tuple, dict[str, tuple[float, int]]]:
     """(median, number of students) per fact, per module/presentation/cutoff of ``rows``."""
+    groups = {_group_of(row) for row in rows}
+    if not groups:
+        return {}
+    bind = session.get_bind()
+    engine = getattr(bind, "engine", bind)
+    stats: dict[tuple[str, str, int], tuple[int, datetime | None, int | None]] = {}
+    for module, presentation, cutoff, cnt, max_at, sum_len in session.execute(
+        select(
+            MLPrediction.code_module,
+            MLPrediction.code_presentation,
+            MLPrediction.cutoff_day,
+            func.count(),
+            func.max(MLPrediction.scored_at),
+            func.sum(func.length(MLPrediction.features_json)),
+        )
+        .where(
+            tuple_(
+                MLPrediction.code_module,
+                MLPrediction.code_presentation,
+                MLPrediction.cutoff_day,
+            ).in_(groups)
+        )
+        .group_by(
+            MLPrediction.code_module,
+            MLPrediction.code_presentation,
+            MLPrediction.cutoff_day,
+        )
+    ):
+        stats[(module, presentation, cutoff)] = (cnt, max_at, sum_len)
+
     result: dict[tuple, dict[str, tuple[float, int]]] = {}
-    for module, presentation, cutoff in {_group_of(row) for row in rows}:
+    for group in groups:
+        sig = stats.get(group, (0, None, None))
+        with _CLASS_MEDIAN_LOCK:
+            engine_cache = _CLASS_MEDIAN_CACHE.get(engine)
+            cached = engine_cache.get(group) if engine_cache is not None else None
+            if cached is not None and cached[0] == sig:
+                result[group] = cached[1]
+                continue
+        module, presentation, cutoff = group
         values: dict[str, list[float]] = {}
         for raw in session.scalars(select(MLPrediction.features_json).where(
             MLPrediction.code_module == module,
@@ -93,7 +139,11 @@ def class_medians(session: Session, rows: list[Any]) -> dict[tuple, dict[str, tu
         )):
             for name, value in parse_facts(raw).items():
                 values.setdefault(name, []).append(value)
-        result[(module, presentation, cutoff)] = ClassFacts(values)
+        facts = ClassFacts(values)
+        with _CLASS_MEDIAN_LOCK:
+            engine_cache = _CLASS_MEDIAN_CACHE.setdefault(engine, {})
+            engine_cache[group] = (sig, facts)
+        result[group] = facts
     return result
 
 

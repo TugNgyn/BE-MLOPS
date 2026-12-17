@@ -196,7 +196,11 @@ def scored_series(session: Session, keys: set[tuple[str, str, str]]) -> dict[tup
         return series
     for row in session.scalars(
         select(MLRiskTrajectory).where(
-            MLRiskTrajectory.student_key.in_({key[2] for key in keys}),
+            tuple_(
+                MLRiskTrajectory.code_module,
+                MLRiskTrajectory.code_presentation,
+                MLRiskTrajectory.student_key,
+            ).in_(keys),
             MLRiskTrajectory.cutoff_day.in_(TRAJECTORY_CUTOFFS),
             MLRiskTrajectory.status == "scored",
             MLRiskTrajectory.risk_score.is_not(None),
@@ -228,7 +232,13 @@ def _due_follow_ups(
 
 
 def action_data(
-    session: Session, rows: list[Any], *, user_id: int, window_days: int
+    session: Session,
+    rows: list[Any],
+    *,
+    user_id: int,
+    window_days: int,
+    series: dict[tuple, list[float]] | None = None,
+    due: dict[tuple[str, str, str], tuple[date, MLPrediction]] | None = None,
 ) -> dict[tuple[str, str, str], dict[str, Any]]:
     """``reasons``, ``last_contact`` and ``facts`` for prediction rows or records."""
     if not rows:
@@ -237,10 +247,12 @@ def action_data(
     today = datetime.now(LOCAL_TZ).date()
     medians = class_medians(session, rows)
     history = contact_history(session, keys)
-    series = scored_series(session, keys)
-    due = {}
-    for batch in batches({key[2] for key in keys}):
-        due.update(_due_follow_ups(session, user_id, today, MLPrediction.student_key.in_(batch)))
+    if series is None:
+        series = scored_series(session, keys)
+    if due is None:
+        due = {}
+        for batch in batches({key[2] for key in keys}):
+            due.update(_due_follow_ups(session, user_id, today, MLPrediction.student_key.in_(batch)))
 
     def due_reason(key: tuple[str, str, str]) -> str | None:
         if key not in due:
@@ -682,33 +694,50 @@ def register_insights(
         today = now.astimezone(LOCAL_TZ).date()
         cells: dict[tuple[int | None, str], dict[str, int]] = {}
         predictions = session.execute(
-            select(MLPrediction, AdvisorAssignment.advisor_id)
+            select(
+                MLPrediction.code_module,
+                MLPrediction.code_presentation,
+                MLPrediction.student_key,
+                MLPrediction.status,
+                MLPrediction.risk_score,
+                MLPrediction.threshold,
+                AdvisorAssignment.advisor_id,
+            )
             .outerjoin(AdvisorAssignment, and_(
                 AdvisorAssignment.code_module == MLPrediction.code_module,
                 AdvisorAssignment.code_presentation == MLPrediction.code_presentation,
                 AdvisorAssignment.student_key == MLPrediction.student_key))
             .where(*_scope(MLPrediction, code_module, code_presentation))
         ).all()
-        interventions = session.scalars(select(Intervention).where(
-            *_scope(Intervention, code_module, code_presentation))).all()
-        by_student: dict[tuple[str, str, str], list[Intervention]] = {}
+        interventions = session.execute(
+            select(
+                Intervention.code_module,
+                Intervention.code_presentation,
+                Intervention.student_key,
+                Intervention.contacted_at,
+                Intervention.status,
+                Intervention.follow_up_date,
+                Intervention.outcome_code,
+            ).where(*_scope(Intervention, code_module, code_presentation))
+        ).all()
+        by_student: dict[tuple[str, str, str], list[Any]] = {}
         for case in interventions:
             by_student.setdefault(key_of(case), []).append(case)
-        for prediction, advisor_id in predictions:
-            cases = by_student.get(key_of(prediction), [])
-            needs = (prediction.status == "scored" and prediction.risk_score is not None
-                     and prediction.threshold is not None and prediction.risk_score >= prediction.threshold)
+        for row in predictions:
+            cases = by_student.get(key_of(row), [])
+            needs = (row.status == "scored" and row.risk_score is not None
+                     and row.threshold is not None and row.risk_score >= row.threshold)
             reached = any(case.contacted_at is not None for case in cases)
             recent = any(case.contacted_at is not None and
                          (case.contacted_at.replace(tzinfo=timezone.utc) if case.contacted_at.tzinfo is None
                           else case.contacted_at) >= now - timedelta(days=7) for case in cases)
-            counts = cells.setdefault((advisor_id, prediction.code_module),
+            counts = cells.setdefault((row.advisor_id, row.code_module),
                                       dict.fromkeys(COVERAGE_FIELDS, 0))
             counts["students"] += 1
             counts["needing_contact"] += needs
             counts["not_yet_contacted"] += needs and not reached
             counts["contacted_last_7d"] += needs and recent
-            counts["needs_review"] += prediction.status != "scored"
+            counts["needs_review"] += row.status != "scored"
             for case in cases:
                 counts["open_cases"] += case.status != "closed"
                 counts["follow_ups_overdue"] += (case.status != "closed" and
@@ -901,7 +930,21 @@ def register_insights(
             )
             candidates = [row for row in session.scalars(query)
                           if key_of(row) not in due_follow_ups]
-            series = scored_series(session, {key_of(row) for row in candidates} | set(due_follow_ups))
+            due_rows = list(due_follow_ups.values())
+            review_rows = [
+                row for row in session.scalars(
+                    select(MLPrediction)
+                    .where(MLPrediction.status != "scored", ~suppressed, *scope)
+                    .order_by(MLPrediction.code_module, MLPrediction.code_presentation,
+                              MLPrediction.student_key)
+                ) if key_of(row) not in due_follow_ups
+            ]
+            series = scored_series(
+                session,
+                set(due_follow_ups)
+                | {key_of(row) for row in candidates}
+                | {key_of(row) for row in review_rows},
+            )
             trends = {key: trend_of(values)[0] for key, values in series.items()}
             candidates.sort(key=lambda row: (
                 -row.risk_score, trends.get(key_of(row)) != "rising", key_of(row),  # type: ignore[operator]
@@ -925,19 +968,15 @@ def register_insights(
                                   threshold=row.threshold)
                 return result
 
-            due_rows = list(due_follow_ups.values())
-            review_rows = [
-                row for row in session.scalars(
-                    select(MLPrediction)
-                    .where(MLPrediction.status != "scored", ~suppressed, *scope)
-                    .order_by(MLPrediction.code_module, MLPrediction.code_presentation,
-                              MLPrediction.student_key)
-                ) if key_of(row) not in due_follow_ups
-            ]
             listed = [row for _, row in due_rows] + candidates + review_rows
-            series = scored_series(session, {key_of(row) for row in listed})
-            trends.update({key: trend_of(values)[0] for key, values in series.items()})
-            data = action_data(session, listed, user_id=actor.user_id, window_days=contacted_days)
+            data = action_data(
+                session,
+                listed,
+                user_id=actor.user_id,
+                window_days=contacted_days,
+                series=series,
+                due=due_follow_ups,
+            )
             keys = {key_of(row) for row in listed}
             runs = {key_of(row): row.run_id for row in listed}
             deferrals: dict[tuple[str, str, str], Any] = {}
