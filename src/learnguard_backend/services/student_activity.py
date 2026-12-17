@@ -33,11 +33,12 @@ from pathlib import Path
 from statistics import median
 from typing import Any, cast
 
+from learnguard_backend.services.live_activity import LiveDays, live_days, live_rows
 from learnguard_backend.services.student_keys import pseudonymous_key
 
 # End of week 4, inclusive — MUST match ml-data settings.CUTOFF_DAY
 # (ml-data/src/learnguard/settings.py) so this view shows exactly the
-# window the model features were built on.
+# window the model features were built on. The weekly data stream moves it forward.
 STUDENT_ACTIVITY_CUTOFF_DAY = 27
 
 # (label, from_day, to_day) — pre-start only counts day >= -14.
@@ -50,6 +51,19 @@ _ACTIVITY_WEEK_BUCKETS: tuple[tuple[str, int, int], ...] = (
 )
 
 _ACTIVITY_BREAKDOWN_TOP = 6
+
+
+def _week_buckets(cutoff: int) -> list[tuple[str, int, int]]:
+    """Weeks 1-4, plus every later week that has streamed days (the last one may be partial)."""
+    return [*_ACTIVITY_WEEK_BUCKETS, *(
+        (f"Tuần {start // 7 + 1}", start, min(start + 6, cutoff))
+        for start in range(STUDENT_ACTIVITY_CUTOFF_DAY + 1, cutoff + 1, 7)
+    )]
+
+
+def activity_cutoff_day(data_dir: Path, code_presentation: str) -> int:
+    """Last day activity is shown for: day 27, or the last streamed day."""
+    return STUDENT_ACTIVITY_CUTOFF_DAY + len(live_days(data_dir, code_presentation))
 _PRE_START_MIN_DAY = -14
 _LOCK_GUARD = threading.Lock()
 _KEY_LOCKS: dict[tuple[Any, ...], threading.Lock] = {}
@@ -286,9 +300,11 @@ def _cached_class_statistics(
     module: str,
     presentation: str,
     stamp: tuple[tuple[int, int], ...],
+    live: LiveDays = (),
 ) -> dict:
     """Aggregate enrolled students once per presentation, including inactive students."""
     data_dir = Path(folder)
+    cutoff = STUDENT_ACTIVITY_CUTOFF_DAY + len(live)
     with _iter_csv(data_dir / "studentInfo.csv") as reader:
         students = {
             student for row in reader
@@ -330,6 +346,13 @@ def _cached_class_statistics(
                         if category:
                             by_type = categories[student]
                             by_type[category] = by_type.get(category, 0) + clicks
+    # Days after the cutoff come from the stream only, never from the recorded file.
+    for student, site, day, clicks in live_rows(live, module, presentation):
+        if student in activity:
+            activity[student][day] = activity[student].get(day, 0) + clicks
+            category = site_types.get(site)
+            if category:
+                categories[student][category] = categories[student].get(category, 0) + clicks
 
     assessments_meta: list[dict[str, object]] = []
     with _iter_csv(data_dir / "assessments.csv") as reader:
@@ -337,7 +360,7 @@ def _cached_class_statistics(
             if row.get("code_module") != module or row.get("code_presentation") != presentation:
                 continue
             assessment_day = _parse_int(row.get("date"))
-            if assessment_day is None or assessment_day > STUDENT_ACTIVITY_CUTOFF_DAY:
+            if assessment_day is None or assessment_day > cutoff:
                 continue
             assessments_meta.append(
                 {
@@ -351,7 +374,7 @@ def _cached_class_statistics(
     assessments_by_id: dict[str, int] = {
         cast(str, item["id_assessment"]): cast(int, item["assessment_day"])
         for item in assessments_meta
-        if 0 <= cast(int, item["assessment_day"]) <= STUDENT_ACTIVITY_CUTOFF_DAY
+        if 0 <= cast(int, item["assessment_day"]) <= cutoff
     }
     all_assessment_ids = {cast(str, item["id_assessment"]) for item in assessments_meta}
 
@@ -385,7 +408,7 @@ def _cached_class_statistics(
                 day = _parse_int(row[i_submitted]) if i_submitted >= 0 else None
                 score = _parse_int(row[i_score]) if i_score >= 0 else None
                 all_student_submissions[student][assessment] = (day, score)
-                if assessment in assessments_by_id and day is not None and 0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY:
+                if assessment in assessments_by_id and day is not None and 0 <= day <= cutoff:
                     student_submissions[student].add(assessment)
                     if score is not None:
                         scores[assessment].append(score)
@@ -402,7 +425,7 @@ def _cached_class_statistics(
 
     if class_size >= 10:
         week_stats = []
-        for _, from_day, to_day in _ACTIVITY_WEEK_BUCKETS:
+        for _, from_day, to_day in _week_buckets(cutoff):
             totals = [
                 sum(value for day, value in daily.items() if from_day <= day <= to_day)
                 for daily in activity.values()
@@ -420,7 +443,7 @@ def _cached_class_statistics(
                 }
             )
         day_stats = {}
-        for day in range(_PRE_START_MIN_DAY, STUDENT_ACTIVITY_CUTOFF_DAY + 1):
+        for day in range(_PRE_START_MIN_DAY, cutoff + 1):
             values = [daily.get(day, 0) for daily in activity.values()]
             day_stats[day] = (
                 _percentile(values, 0.25),
@@ -438,17 +461,17 @@ def _cached_class_statistics(
             if vals
         }
         class_clicks = [
-            sum(value for day, value in daily.items() if 0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY)
+            sum(value for day, value in daily.items() if 0 <= day <= cutoff)
             for daily in activity.values()
         ]
         class_days = [
-            sum(0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY for day in daily)
+            sum(0 <= day <= cutoff for day in daily)
             for daily in activity.values()
         ]
         class_recency = [
-            STUDENT_ACTIVITY_CUTOFF_DAY - max(day for day in daily if 0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY)
+            cutoff - max(day for day in daily if 0 <= day <= cutoff)
             for daily in activity.values()
-            if any(0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY for day in daily)
+            if any(0 <= day <= cutoff for day in daily)
         ]
         class_submitted = [len(values) for values in student_submissions.values()]
         class_averages = [sum(values) / len(values) for values in student_scores.values() if values]
@@ -483,13 +506,13 @@ def _cached_class_statistics(
     }
 
 
-def _class_statistics(data_dir: Path, module: str, presentation: str) -> dict:
+def _class_statistics(data_dir: Path, module: str, presentation: str, live: LiveDays = ()) -> dict:
     """Return cached presentation-level statistics, keyed by file stamps."""
     resolved = data_dir.resolve()
     folder = str(resolved)
     stamp = tuple(_file_stamp(resolved / name) for name in _CLASS_STATS_FILES)
-    with _lock_for(("class_stats", folder, module, presentation, stamp)):
-        return _cached_class_statistics(folder, module, presentation, stamp)
+    with _lock_for(("class_stats", folder, module, presentation, stamp, live)):
+        return _cached_class_statistics(folder, module, presentation, stamp, live)
 
 
 def _percentile(values: list[int], fraction: float) -> float:
@@ -507,8 +530,9 @@ def build_student_activity(
     id_student: int,
 ) -> dict[str, object]:
     """Build the /activity payload for one student from the raw CSVs."""
-    cutoff = STUDENT_ACTIVITY_CUTOFF_DAY
-    class_data = _class_statistics(data_dir, code_module, code_presentation)
+    live = live_days(data_dir, code_presentation)
+    cutoff = STUDENT_ACTIVITY_CUTOFF_DAY + len(live)
+    class_data = _class_statistics(data_dir, code_module, code_presentation, live)
     class_activity = class_data["activity"]
     class_size = len(class_activity)
 
@@ -532,7 +556,7 @@ def build_student_activity(
             clicks = _parse_int(row[5])
             if day is None or clicks is None or clicks <= 0:
                 continue
-            if day < _PRE_START_MIN_DAY or day > cutoff:
+            if day < _PRE_START_MIN_DAY or day > STUDENT_ACTIVITY_CUTOFF_DAY:
                 continue
             clicks_by_day[day] = clicks_by_day.get(day, 0) + clicks
             category = site_types.get(row[3].strip())
@@ -541,7 +565,7 @@ def build_student_activity(
 
     week_stats = class_data["week_stats"]
     weeks: list[dict[str, object]] = []
-    for idx, (label, from_day, to_day) in enumerate(_ACTIVITY_WEEK_BUCKETS):
+    for idx, (label, from_day, to_day) in enumerate(_week_buckets(cutoff)):
         bucket = {
             day: clicks
             for day, clicks in clicks_by_day.items()
@@ -621,7 +645,7 @@ def build_student_activity(
     eligible = [row for row in submission_rows if 0 <= cast(int, row["assessment_day"]) <= cutoff]
     submitted_rows = [row for row in eligible if row["submitted_day"] is not None and 0 <= cast(int, row["submitted_day"]) <= cutoff]
     own_scores = [cast(int, row["score"]) for row in submitted_rows if row["score"] is not None]
-    own_clicks = sum(clicks_by_day.get(day, 0) for day in range(28))
+    own_clicks = sum(clicks_by_day.get(day, 0) for day in range(cutoff + 1))
     own_average = sum(own_scores) / len(own_scores) if own_scores else None
     class_clicks_sorted = class_data["class_clicks_sorted"]
     class_averages_sorted = class_data["class_averages_sorted"]
@@ -647,7 +671,7 @@ def build_student_activity(
             "class_median_clicks_w12": summary_medians["class_median_clicks_w12"] if summary_medians is not None else None,
             "class_median_clicks_w34": summary_medians["class_median_clicks_w34"] if summary_medians is not None else None,
             "class_median_clicks": summary_medians["class_median_clicks"] if summary_medians is not None else None,
-            "days_active": sum(clicks_by_day.get(day, 0) > 0 for day in range(28)),
+            "days_active": sum(clicks_by_day.get(day, 0) > 0 for day in range(cutoff + 1)),
             "class_median_days_active": summary_medians["class_median_days_active"] if summary_medians is not None else None,
             "class_median_days_since_active": summary_medians["class_median_days_since_active"] if summary_medians is not None else None,
             "class_median_submitted": summary_medians["class_median_submitted"] if summary_medians is not None else None,

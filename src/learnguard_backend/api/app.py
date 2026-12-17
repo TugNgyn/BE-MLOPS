@@ -95,7 +95,11 @@ from learnguard_backend.services.briefs import (
     AdvisorBriefService,
     build_context,
 )
-from learnguard_backend.services.class_statistics import ClassNotFound, build_class_statistics
+from learnguard_backend.services.class_statistics import (
+    ClassNotFound,
+    CutoffOutOfRange,
+    build_class_statistics,
+)
 from learnguard_backend.services.admin_statistics import build_admin_statistics
 from learnguard_backend.services.chat import AdvisorChatService, chat_provenance
 from learnguard_backend.services.chat_context import (
@@ -107,7 +111,6 @@ from learnguard_backend.services.llm_faults import FaultInjectingLLM, Unconfigur
 from learnguard_backend.services.oulad_signals import warm_oulad_cache
 from learnguard_backend.services.rescoring import RescoringService
 from learnguard_backend.services.student_activity import (
-    STUDENT_ACTIVITY_CUTOFF_DAY,
     build_student_activity,
     resolve_student_id,
 )
@@ -266,8 +269,8 @@ class ActivitySummaryOut(BaseModel):
 
 
 class PredictionActivityOut(BaseModel):
-    # Raw OULAD behaviour stats for one student up to the day-27 cutoff
-    # (matches ml-data CUTOFF_DAY) — rendered by the Student Profile cards.
+    # Raw OULAD behaviour stats for one student up to the day-27 cutoff (matches
+    # ml-data CUTOFF_DAY), or up to the last streamed day — Student Profile cards.
     cutoff_day: int
     class_size: int = 0
     days: list[ActivityDayOut] = Field(default_factory=list)
@@ -1353,11 +1356,13 @@ def create_app(
              response_model=ClassStatisticsOut, tags=['advisor'],
              summary='Point-in-time learning averages for the entire active class')
     def class_statistics(code_module: str, code_presentation: str, actor: Actor,
-                         cutoff_day: Annotated[int, Query(ge=0, le=27)] = 27):
+                         cutoff_day: Annotated[int, Query(ge=0, le=55)] = 27):
         try:
             result = build_class_statistics(_oulad_data_dir(), code_module, code_presentation, cutoff_day)
         except ClassNotFound as exc:
             raise HTTPException(status_code=404, detail='class_not_found') from exc
+        except CutoffOutOfRange as exc:
+            raise HTTPException(status_code=422, detail='cutoff_day_out_of_range') from exc
         except OSError as exc:
             raise HTTPException(status_code=503, detail='class_statistics_data_unavailable') from exc
         _repositories()[1].append(_audit_event(
@@ -1518,7 +1523,7 @@ def create_app(
                 payload={
                     "code_module": code_module,
                     "code_presentation": code_presentation,
-                    "cutoff_day": STUDENT_ACTIVITY_CUTOFF_DAY,
+                    "cutoff_day": activity["cutoff_day"],
                     "total_clicks": sum(
                         week["clicks"] for week in activity["weeks"]  # type: ignore[attr-defined]
                     ),

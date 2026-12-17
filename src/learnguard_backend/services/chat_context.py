@@ -209,7 +209,7 @@ def apply_semantic_layer(prediction_ctx: dict[str, Any]) -> dict[str, Any]:
     else:  # "scored" or other
         danh_gia_risk = "NGUY CƠ RỚT MÔN CAO (Cần can thiệp)" if is_high_risk else "NGUY CƠ THẤP / AN TOÀN"
         giai_thich_risk = (
-            f"Xác suất sinh viên có nguy cơ rớt môn được dự báo bởi mô hình AI (dựa trên 4 tuần đầu kỳ). "
+            f"Xác suất sinh viên có nguy cơ rớt môn được dự báo bởi mô hình AI (dựa trên dữ liệu đến ngày chốt số liệu của hồ sơ). "
             f"Giá trị hiện tại là {risk_score} (ngưỡng phân loại là {thresh_val}). "
             f"{'Vượt ngưỡng -> Sinh viên cần được cố vấn hỗ trợ sớm.' if is_high_risk else 'Dưới ngưỡng -> Sinh viên đang tiến độ tốt.'}"
         )

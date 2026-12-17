@@ -53,6 +53,31 @@ def _in_progress() -> HTTPException:
     })
 
 
+def queue_command(sessions: sessionmaker[Session], action: str, actor: Principal) -> dict[str, Any]:
+    """Queue one command for the stream service; 409 while another one is open."""
+    try:
+        with sessions.begin() as session:
+            is_open = StreamCommand.status.in_(OPEN_STATUSES)
+            if not _online(session.get(StreamStatus, 1)):
+                # A dead service never closes its commands. The UPDATE runs before the
+                # insert below, so the one-open-command index stays satisfied.
+                session.execute(update(StreamCommand).where(is_open).values(
+                    status="failed", finished_at=datetime.now(UTC), message=STALE_MESSAGE))
+            elif session.scalar(select(StreamCommand.id).where(is_open).limit(1)) is not None:
+                raise _in_progress()
+            command = StreamCommand(action=action, status="pending",
+                                    requested_by=actor.user_id, requested_at=datetime.now(UTC))
+            session.add(command)
+            session.flush()
+            session.add(AuditLog(
+                user_id=actor.user_id, action="stream_command", entity="stream_command",
+                entity_id=str(command.id),
+                payload={"action": action, "actor_email": actor.email}))
+            return _row(command)
+    except IntegrityError:  # another request queued first
+        raise _in_progress() from None
+
+
 def register_stream(app: FastAPI, session_factory: sessionmaker[Session] | None = None) -> None:
     def factory() -> sessionmaker[Session]:
         if session_factory is None:
@@ -78,24 +103,4 @@ def register_stream(app: FastAPI, session_factory: sessionmaker[Session] | None 
     def queue_stream_command(
         body: StreamCommandIn, actor: Annotated[Principal, Depends(request_principal)],
     ) -> dict[str, Any]:
-        try:
-            with factory().begin() as session:
-                is_open = StreamCommand.status.in_(OPEN_STATUSES)
-                if not _online(session.get(StreamStatus, 1)):
-                    # A dead service never closes its commands. The UPDATE runs before the
-                    # insert below, so the one-open-command index stays satisfied.
-                    session.execute(update(StreamCommand).where(is_open).values(
-                        status="failed", finished_at=datetime.now(UTC), message=STALE_MESSAGE))
-                elif session.scalar(select(StreamCommand.id).where(is_open).limit(1)) is not None:
-                    raise _in_progress()
-                command = StreamCommand(action=body.action, status="pending",
-                                        requested_by=actor.user_id, requested_at=datetime.now(UTC))
-                session.add(command)
-                session.flush()
-                session.add(AuditLog(
-                    user_id=actor.user_id, action="stream_command", entity="stream_command",
-                    entity_id=str(command.id),
-                    payload={"action": body.action, "actor_email": actor.email}))
-                return _row(command)
-        except IntegrityError:  # another request queued first
-            raise _in_progress() from None
+        return queue_command(factory(), body.action, actor)
