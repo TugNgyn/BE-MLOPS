@@ -74,6 +74,7 @@ optional `alert_state` and `weeks_open` (no score or threshold):
 - `carried`: open from earlier weeks (`weeks_open` weeks);
 - `below_threshold`: open, currently under the near-threshold band.
 
+A reopened case stays open in later weeks, even when the level drops again, until it is handled again.
 Handled means a `contacted` or `closed` intervention (`planned` and `no_response` keep the case open), a disagreement not followed by a later "agree", or an
 `already_supported` / `not_needed` deferral. These and manual flags hold across weekly runs; due follow-ups
 return as before. Within one priority the order is the list above, then higher level, then longer open.

@@ -118,6 +118,7 @@ class Analysis:
     level: int = 0
     weeks_open: int = 0
     weekly_at: datetime | None = None  # latest weekly run of this person
+    reopened_at: datetime | None = None
 
 
 def _person_alert(modules: list[dict[str, Any]], alerts: dict[tuple[str, str, str], Alert]) -> Alert | None:
@@ -175,7 +176,8 @@ def analyse(
         result[person] = Analysis(codes, priority, affected) if alert is None else Analysis(
             codes, priority, affected, alert.state, alert.level, alert.weeks_open,
             max(alerts[key].scored_at for m in modules
-                if (key := (m["code_module"], m["code_presentation"], m["student_key"])) in alerts))
+                if (key := (m["code_module"], m["code_presentation"], m["student_key"])) in alerts),
+            alert.reopened_at)
     return result
 
 
@@ -395,6 +397,9 @@ def _suppressed(last: WorkItem | None, found: Analysis, today: date) -> bool:
         return False
     # A rise reported by a weekly run after the item was finished reopens it.
     if found.state == "escalated" and found.weekly_at and as_utc(last.updated_at) < found.weekly_at:
+        return False
+    # A reopened case stays reopened when a later week drops back.
+    if found.state and found.reopened_at and as_utc(last.updated_at) < found.reopened_at:
         return False
     days = (today - last.done_day).days
     return (last.done_kind == "contacted" and days < CONTACTED_SUPPRESS_DAYS) or (

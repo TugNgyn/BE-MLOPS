@@ -42,6 +42,7 @@ class Alert:
     level: int  # current: 0 below, 1 near, 2 at or above the threshold
     peak: int  # highest level since the baseline
     scored_at: datetime
+    reopened_at: datetime | None = None  # latest run above the level at handling
 
 
 def level_of(score: float | None, threshold: float | None) -> int | None:
@@ -87,13 +88,20 @@ def alert_states(session: Session, student_keys: set[str]) -> dict[Key, Alert]:
         if key not in handled or as_utc(at) >= handled[key][0]:
             handled[key] = (as_utc(at), level)
 
+    def scored_by(key: Key, at: datetime) -> MLRiskTrajectory | None:
+        """The score the advisor saw at ``at``; the earliest one when all were written later."""
+        past = sorted(history.get(key, []), key=lambda r: r.cutoff_day)
+        known = [r for r in past if as_utc(r.scored_at) <= as_utc(at)] or past[:1]
+        return known[-1] if known else None
+
     for contact in _rows(session, Intervention, keys):
         if contact.status not in HANDLING_STATUSES:
             continue
-        past = sorted(history.get(_key(contact), []), key=lambda r: r.cutoff_day)
-        known = [r for r in past if as_utc(r.scored_at) <= as_utc(contact.created_at)] or past[:1]
-        handle(_key(contact), contact.created_at,
-               level_of(known[-1].risk_score, known[-1].threshold) if known else None)
+        # When it became handled, which can be long after the plan was recorded.
+        at = (contact.status_changed_at if contact.status == "closed" else None) or (
+            contact.contacted_at or contact.updated_at or contact.created_at)
+        seen = scored_by(_key(contact), at)
+        handle(_key(contact), at, level_of(seen.risk_score, seen.threshold) if seen else None)
     assessments = sorted(_rows(session, PredictionAssessment, keys), key=lambda r: r.assessment_id)
     standing: dict[Key, PredictionAssessment] = {}
     for opinion in assessments:  # a later "agree" withdraws a disagreement
@@ -116,19 +124,29 @@ def alert_states(session: Session, student_keys: set[str]) -> dict[Key, Alert]:
         level = current or 0
         alerted = [day for day, found in levels if found]
         state: str | None = None
-        if key in handled:
-            at_handling = handled[key][1]
-            if at_handling is not None and level > at_handling:
-                state = "escalated"
-        elif not alerted:
+        reopened_at: datetime | None = None
+        closed = key in handled
+        if closed:
+            at, at_handling = handled[key]
+            seen = scored_by(key, at)
+            if at_handling is not None:
+                since = [(r.scored_at, level_of(r.risk_score, r.threshold) or 0) for r in past
+                         if seen is None or r.cutoff_day > seen.cutoff_day]
+                since.append((row.scored_at, level))
+                above = [as_utc(when) for when, found in since if found > at_handling]
+                reopened_at = max(above, default=None)
+                closed = reopened_at is None
+        if closed:
+            pass
+        elif not alerted and key not in handled:
             state = "new" if level else None
         elif current == 0:
             state = "below_threshold"
         else:
-            state = "escalated" if level > levels[-1][1] else "carried"
+            state = "escalated" if level > (levels[-1][1] if levels else 0) else "carried"
         weeks = (row.cutoff_day - alerted[0]) // 7 if alerted else 0
         result[key] = Alert(state, weeks, level, max([level, *(found for _, found in levels)]),
-                            as_utc(row.scored_at))
+                            as_utc(row.scored_at), reopened_at)
     return result
 
 

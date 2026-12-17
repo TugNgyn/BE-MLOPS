@@ -87,6 +87,30 @@ class WeeklyBacklogTests(InsightsCase):
         self.assertEqual({n: state for n, (state, _) in self.listed().items()},
                          {1: "escalated", 2: "escalated", 3: "escalated"})
 
+    def test_reopened_case_stays_open_when_the_level_drops_again(self):
+        key = self.alerted(1, 0.4)
+        self.board()
+        self.contact(key)
+        self.week(key, 34, 0.9)
+        self.assertEqual(self.listed(), {1: ("escalated", 1)})
+        self.week(key, 41, 0.4)  # back to the level at handling; the board was not opened in week 34
+        self.assertEqual(self.listed(), {1: ("carried", 2)})
+        self.assertNotEqual(self.board()[1][0], "done")
+        self.week(key, 48, 0.1)
+        self.assertEqual(self.listed(), {1: ("below_threshold", 3)})
+        self.contact(key, contacted_at=datetime.now(timezone.utc))
+        self.assertEqual(self.listed(), {})
+
+    def test_handling_level_is_taken_when_the_student_was_reached(self):
+        key = self.alerted(1, 0.4)
+        self.week(key, 34, 0.9)
+        # Planned before week 34, reached after it: the advisor acted on the higher level.
+        planned_at = NOW - timedelta(days=1)
+        self.contact(key, days_ago=1, contacted_at=datetime.now(timezone.utc))
+        with self.factory.begin() as session:
+            session.get(MLRiskTrajectory, (*key, 27)).scored_at = planned_at - timedelta(days=1)
+        self.assertEqual(self.listed(), {})
+
     def test_planned_or_unanswered_contact_keeps_the_case_open(self):
         planned, unanswered = self.alerted(1), self.alerted(2)
         self.board()
