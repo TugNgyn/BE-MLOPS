@@ -18,6 +18,8 @@ from learnguard_backend.db.entities import (
     Brief,
     MLPrediction,
     PredictionRescore,
+    StreamCommand,
+    StreamStatus,
     User,
 )
 from learnguard_backend.services.rescoring import RescoringService
@@ -63,6 +65,21 @@ class RescoringTests(unittest.TestCase):
             self.assertEqual(s.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.action == 'prediction_rescore_confirm')), 1)
         self.assertEqual(len(self.service.history(KEY)), 1)
 
+    def test_weekly_stream_profile_queues_a_stream_rescore(self):
+        with self.factory.begin() as s:
+            s.get(MLPrediction, KEY).cutoff_day = 34
+        actor = SimpleNamespace(user_id=1, email='dev@example.test')
+        self.assert_status(503, lambda: self.service.preview(KEY, actor))
+        with self.factory.begin() as s:
+            s.add(StreamStatus(id=1, current_day=34, heartbeat_at=datetime.now(timezone.utc)))
+        queued = self.service.preview(KEY, actor)
+        self.assertEqual(queued['status'], 'queued')
+        with self.factory() as s:
+            command = s.get(StreamCommand, queued['command_id'])
+            self.assertEqual((command.action, command.status), ('rescore', 'pending'))
+            self.assertEqual(s.scalar(select(func.count()).select_from(PredictionRescore)), 0)
+        self.assert_status(409, lambda: self.service.preview(KEY, actor))
+
     def assert_status(self, status, fn):
         with self.assertRaises(HTTPException) as error: fn()
         self.assertEqual(error.exception.status_code, status)
@@ -95,7 +112,7 @@ class RescoringTests(unittest.TestCase):
         self.assert_status(409, lambda: self.service.confirm(KEY, job['request_id'], self.actor))
 
     def test_cutoff_and_rate_limit(self):
-        with self.factory.begin() as s: s.get(MLPrediction, KEY).cutoff_day = 41
+        with self.factory.begin() as s: s.get(MLPrediction, KEY).cutoff_day = 20
         with self.assertRaises(HTTPException) as error:
             self.service.preview(KEY, self.actor)
         self.assertEqual(error.exception.status_code, 409)

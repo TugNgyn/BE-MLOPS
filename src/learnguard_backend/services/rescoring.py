@@ -15,15 +15,18 @@ from pathlib import Path
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
+from learnguard_backend.api.stream import _online, queue_command
 from learnguard_backend.db.entities import (
     AuditLog,
     Brief,
     ChatSession,
     MLPrediction,
     PredictionRescore,
+    StreamStatus,
 )
 from learnguard_backend.db.repository import SQLMLPredictionRepository
 from learnguard_backend.services.auto_assignment import assign_unassigned
+from learnguard_backend.services.live_activity import LIVE_PRESENTATION
 
 
 def _json(value):
@@ -132,6 +135,23 @@ class RescoringService:
             MLPrediction.code_module == key[0], MLPrediction.code_presentation == key[1],
             MLPrediction.student_key == key[2])
 
+    def queue_stream_rescore(self, actor):
+        """Weekly-stream scores cannot be recomputed one by one: ask the stream service instead."""
+        with self.factory() as session:
+            online = _online(session.get(StreamStatus, 1))
+        if not online:
+            raise HTTPException(503, {
+                'code': 'stream_service_offline',
+                'message': 'Dịch vụ luồng dữ liệu đang tắt nên chưa chấm lại được. Điểm hiện tại được giữ nguyên.',
+            })
+        command = queue_command(self.factory, 'rescore', actor)
+        return {
+            'status': 'queued',
+            'command_id': command['id'],
+            'message': 'Đã gửi yêu cầu chấm lại. Dịch vụ luồng dữ liệu sẽ chấm lại cả khoá 2014B đến ngày đã '
+                       'phát gần nhất và tự lưu kết quả. Vui lòng tải lại hồ sơ sau vài phút.',
+        }
+
     def preview(self, key, actor):
         now = datetime.now(timezone.utc)
         with self.factory() as session:
@@ -144,6 +164,8 @@ class RescoringService:
             if row is None:
                 raise HTTPException(404, 'prediction_not_found')
             before = _record(row)
+        if key[1] == LIVE_PRESENTATION and before['cutoff_day'] > 27:
+            return self.queue_stream_rescore(actor)
         if before['cutoff_day'] != 27 or before['threshold'] is None:
             raise HTTPException(409, {
                 'code': 'rescore_requires_day_27_and_threshold',
