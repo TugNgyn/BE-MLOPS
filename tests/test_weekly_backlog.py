@@ -87,8 +87,18 @@ class WeeklyBacklogTests(InsightsCase):
         self.assertEqual({n: state for n, (state, _) in self.listed().items()},
                          {1: "escalated", 2: "escalated", 3: "escalated"})
 
+    def test_planned_or_unanswered_contact_keeps_the_case_open(self):
+        planned, unanswered = self.alerted(1), self.alerted(2)
+        self.board()
+        self.contact(planned, status="planned")
+        self.contact(unanswered, status="no_response")
+        for key in (planned, unanswered):
+            self.week(key, 34, 0.9)
+        self.assertEqual(self.listed(), {1: ("carried", 1), 2: ("carried", 1)})
+        self.assertNotIn("done", {column for column, _ in self.board().values()})
+
     def test_due_follow_up_still_returns(self):
         key = self.alerted(1)
-        self.contact(key, status="planned", follow_up=NOW.date() - timedelta(days=1))
+        self.contact(key, follow_up=NOW.date() - timedelta(days=1))
         self.week(key, 34, 0.1)
         self.assertEqual(self.listed(), {1: (None, None)})

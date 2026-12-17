@@ -2,7 +2,7 @@
 
 Baseline predictions are scored at ``BASELINE_CUTOFF``. A later ``cutoff_day`` means the weekly
 stream re-scored the student. For those students an alert is an open case until an advisor
-handles it (intervention, disagreement, suppressing deferral); a lower score never closes it,
+handles it (contacted or closed intervention, disagreement, suppressing deferral); a lower score never closes it,
 and a level above the one at handling time reopens it. Baseline students are not reported here,
 so every caller behaves as before without weekly data.
 """
@@ -26,6 +26,8 @@ from learnguard_backend.services.query_batches import batches
 BASELINE_CUTOFF = 27
 NEAR_MARGIN = 0.15  # same as person_work.NEAR_THRESHOLD_MARGIN
 SUPPRESSING_DEFERRALS = ("already_supported", "not_needed")
+# "planned" and "no_response" have not reached the student: the case stays open.
+HANDLING_STATUSES = ("contacted", "closed")
 STATE_ORDER = {"escalated": 0, "new": 1, "carried": 2, "below_threshold": 3}
 
 Key = tuple[str, str, str]
@@ -86,6 +88,8 @@ def alert_states(session: Session, student_keys: set[str]) -> dict[Key, Alert]:
             handled[key] = (as_utc(at), level)
 
     for contact in _rows(session, Intervention, keys):
+        if contact.status not in HANDLING_STATUSES:
+            continue
         past = sorted(history.get(_key(contact), []), key=lambda r: r.cutoff_day)
         known = [r for r in past if as_utc(r.scored_at) <= as_utc(contact.created_at)] or past[:1]
         handle(_key(contact), contact.created_at,
