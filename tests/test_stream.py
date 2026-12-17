@@ -48,7 +48,27 @@ class StreamApiTests(WorkflowCase):
             session.get(StreamStatus, 1).heartbeat_at = now - timedelta(seconds=31)
         self.assertFalse(self.admin.get("/admin/stream").json()["service_online"])
 
+    def test_offline_service_open_command_is_superseded(self):
+        for status in ("pending", "running"):
+            with self.subTest(status=status):
+                old = self.queue("next_week").json()["id"]
+                with self.factory.begin() as session:
+                    session.get(StreamCommand, old).status = status
+                    session.merge(StreamStatus(
+                        id=1, current_day=28,
+                        heartbeat_at=datetime.now(timezone.utc) - timedelta(seconds=31)))
+                response = self.queue("rescore")
+                self.assertEqual(response.status_code, 202, response.text)
+                with self.factory() as session:
+                    stale = session.get(StreamCommand, old)
+                    self.assertEqual(stale.status, "failed")
+                    self.assertIsNotNone(stale.finished_at)
+                    self.assertIn("ngừng hoạt động", stale.message)
+
     def test_one_open_command_at_a_time_and_audit(self):
+        with self.factory.begin() as session:
+            session.add(StreamStatus(
+                id=1, current_day=28, heartbeat_at=datetime.now(timezone.utc)))
         first = self.queue("next_week")
         self.assertEqual(first.status_code, 202, first.text)
         self.assertEqual((first.json()["status"], first.json()["requested_by"]), ("pending", ADMIN))
