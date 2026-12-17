@@ -31,6 +31,7 @@ from learnguard_backend.api.advisor_workflow import (
     assigned_filter,
     register_advisor_workflow,
 )
+from learnguard_backend.api.stream import register_stream
 from learnguard_backend.api.support_routes import register_support_routes
 from learnguard_backend.api.auth import (
     AuthenticationMiddleware,
@@ -882,6 +883,7 @@ def create_app(
     register_feedback_loop(app, settings, _session_factory)
     register_monitoring(app, settings, _session_factory)
     register_support_routes(app, _session_factory)
+    register_stream(app, _session_factory)
 
     @app.post("/auth/login", response_model=TokenResponse, tags=["auth"])
     def login(body: LoginRequest, request: Request) -> TokenResponse:

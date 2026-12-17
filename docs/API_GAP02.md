@@ -319,14 +319,43 @@ the response includes `offset`.
 }
 ```
 
-`points` always has days 13, 27, 41, 55 (weeks 2, 4, 6, 8). A cutoff without a row has
-`status: "not_available"` and `null` values: draw a gap. The trend compares the latest point
-with `status = "scored"` to the previous one; `flat` when the difference is at most 0.05;
-`unknown` with fewer than two.
+`points` has one item per stored row of the student, ordered by `cutoff_day` (any day; the
+weekly stream writes days 13, 27, 34, 41, 48, 55). Days without a row are not padded, so the
+array can be empty. `week` is `cutoff_day // 7 + 1` (13 → 2, 27 → 4, 34 → 5): use
+`cutoff_day` as the x axis. The trend compares the latest point with `status = "scored"` to
+the previous one; `flat` when the difference is at most 0.05; `unknown` with fewer than two.
+
+`POST {student}/rescore` returns 409 with `detail.code =
+"rescore_requires_day_27_and_threshold"` and a Vietnamese `detail.message` when the stored
+prediction's `cutoff_day` is not 27 or it has no threshold.
 
 Table `ml_risk_trajectory` (written by the ML batch job, read by the API): `code_module`,
 `code_presentation`, `student_key`, `cutoff_day` (together the primary key), `risk_score`
 (nullable), `threshold` (nullable), `status`, `model_version`, `scored_at`.
+
+## Live data stream (admin)
+
+`GET /admin/stream`:
+
+```text
+{
+  "service_online": bool,          // stream_status.heartbeat_at younger than 30 s
+  "current_day": int|null,
+  "days": [{"sim_day","sim_week","events","clicks","active_students","updated_at"}],
+  "runs": [{"id","cutoff_day","sim_week","status","scored","risk_up","risk_down",
+            "drift_decision","max_psi","finished_at"}],
+  "commands": [{"id","action","status","requested_by","requested_at","finished_at","message"}]
+}
+```
+
+`days` is ordered by `sim_day`, `runs` by `id`, `commands` newest first (last 10). Run
+`status` is `ok|quarantined|failed`.
+
+`POST /admin/stream/commands` with `{"action": "next_week"|"rescore"|"restore"}` returns 202
+and the queued command (`status: "pending"`), or 409 `detail.code =
+"stream_command_in_progress"` while one is `pending` or `running`. The POST is audited as
+`stream_command`. The stream service (role `lg_ml_writer`) writes the `stream_*` tables and
+moves a command to `running`, then `done` or `failed`.
 
 ## F6 weekly priority list
 
@@ -634,6 +663,8 @@ transactionally while any account has the manager role.
 | `GET /model-card` | 403 | 403 | Allow |
 | `GET /monitoring/llm-health` | 403 | 403 | Allow |
 | `GET /monitoring/alerts` | 403 | 403 | Allow |
+| `GET /admin/stream` | 403 | 403 | Allow |
+| `POST /admin/stream/commands` | 403 | 403 | Allow |
 | `GET /system/info` | Allow | Allow | Allow |
 | `POST /auth/login` | Public | Public | Public |
 | `GET /auth/me` | Allow | Allow | Allow |

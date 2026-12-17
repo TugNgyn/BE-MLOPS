@@ -263,6 +263,8 @@ class StudentAuthorizationTests(WorkflowCase):
             ("POST", "/outcomes/replay", course, 503),
             ("GET", "/monitoring/status", None, 200),
             ("GET", "/model-card", None, 200),
+            ("GET", "/admin/stream", None, 200),
+            ("POST", "/admin/stream/commands", {"action": "rescore"}, 202),
             ("GET", "/audit-logs", None, 200),
             ("GET", "/evaluations", None, 503),
             ("POST", "/evaluations/run", None, 503),

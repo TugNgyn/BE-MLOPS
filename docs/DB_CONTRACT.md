@@ -116,7 +116,7 @@ Contract đầy đủ: **`ml-data/docs/M5_PREDICTION_BATCH.md` §4**. Bản ché
 | `review_reason` | VARCHAR NULL | `insufficient_data` / `high_uncertainty` / `no_prediction` / NULL |
 | `model_version` | VARCHAR | Format `{algo}-v1:{hash}:{hash}:{hash}` |
 | `snapshot_version` | VARCHAR | Format `snapshot-v1:cutoff{day}:{hash}:{hash}` |
-| `cutoff_day` | INTEGER | Ngày cắt point-in-time (hiện 27) |
+| `cutoff_day` | INTEGER | Ngày cắt point-in-time (batch: 27; luồng hằng tuần: 13..55, có thể khác nhau giữa các dòng) |
 | `top_signals_json` | TEXT | JSON array tối đa 5 signal `{feature_name, contribution, direction}` — backend parse khi đọc |
 | `run_id` | VARCHAR | Run sinh ra dòng này (provenance) |
 | `scored_at` | TIMESTAMPTZ | Thời điểm chấm |

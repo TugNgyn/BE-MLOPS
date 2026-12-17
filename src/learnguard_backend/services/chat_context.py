@@ -43,12 +43,12 @@ FEATURE_SEMANTICS: dict[str, dict[str, str]] = {
     "n_clicks_before_cutoff": {
         "ten": "Tổng lượt tương tác học tập (VLE)",
         "don_vi": "lượt click",
-        "mo_ta": "Tổng số lượt truy cập và thao tác với học liệu trên hệ thống LMS/VLE trước ngày cutoff (ngày 27).",
+        "mo_ta": "Tổng số lượt truy cập và thao tác với học liệu trên hệ thống LMS/VLE trước ngày chốt số liệu (cutoff) của hồ sơ.",
     },
     "click_trend_w3_w4": {
-        "ten": "Xu hướng tương tác tuần 3-4 so với tuần 1-2",
+        "ten": "Xu hướng tương tác từ ngày 14 đến ngày cutoff so với tuần 1-2",
         "don_vi": "% biến động",
-        "mo_ta": "Mức độ tăng hoặc giảm tương tác VLE ở 2 tuần gần nhất so với 2 tuần đầu kỳ (số âm thể hiện sự sụt giảm tương tác rõ rệt).",
+        "mo_ta": "Mức độ tăng hoặc giảm tương tác VLE từ ngày 14 đến ngày cutoff so với 2 tuần đầu kỳ (số âm thể hiện sự sụt giảm tương tác rõ rệt).",
     },
     "n_submitted_before_cutoff": {
         "ten": "Số bài đánh giá đã nộp",

@@ -88,8 +88,6 @@ RISK_BAND_LABELS = {
     "below_threshold": "Dưới ngưỡng",
     "unknown": "Không có dữ liệu",
 }
-# Weeks 2, 4, 6, 8 (end of week, inclusive; week 4 = day 27 as in student_activity).
-TRAJECTORY_CUTOFFS = (13, 27, 41, 55)
 FLAT_TOLERANCE = 0.05
 
 
@@ -201,7 +199,6 @@ def scored_series(session: Session, keys: set[tuple[str, str, str]]) -> dict[tup
                 MLRiskTrajectory.code_presentation,
                 MLRiskTrajectory.student_key,
             ).in_(keys),
-            MLRiskTrajectory.cutoff_day.in_(TRAJECTORY_CUTOFFS),
             MLRiskTrajectory.status == "scored",
             MLRiskTrajectory.risk_score.is_not(None),
         ).order_by(MLRiskTrajectory.cutoff_day)
@@ -851,23 +848,18 @@ def register_insights(
         key = (code_module, code_presentation, student_key)
         with factory().begin() as session:
             _prediction(session, key)
-            rows = {
-                row.cutoff_day: row for row in session.scalars(
-                    select(MLRiskTrajectory).where(*_by_profile(MLRiskTrajectory, key))
-                )
-            }
-            points: list[dict[str, Any]] = []
-            for day in TRAJECTORY_CUTOFFS:
-                row = rows.get(day)
-                points.append({
-                    "cutoff_day": day,
-                    "week": (day + 1) // 7,
-                    "risk_score": row.risk_score if row else None,
-                    "threshold": row.threshold if row else None,
-                    "status": row.status if row else "not_available",
-                    "model_version": row.model_version if row else None,
-                    "scored_at": _iso(row.scored_at) if row else None,
-                })
+            points: list[dict[str, Any]] = [{
+                "cutoff_day": row.cutoff_day,
+                "week": row.cutoff_day // 7 + 1,  # course days are 0-based
+                "risk_score": row.risk_score,
+                "threshold": row.threshold,
+                "status": row.status,
+                "model_version": row.model_version,
+                "scored_at": _iso(row.scored_at),
+            } for row in session.scalars(
+                select(MLRiskTrajectory).where(*_by_profile(MLRiskTrajectory, key))
+                .order_by(MLRiskTrajectory.cutoff_day)
+            )]
             trend, delta = trend_of(scored_series(session, {key}).get(key, []))
             _audit(session, actor, "trajectory_read", "ml_prediction", student_key, _profile(*key))
         if actor.role == "advisor":
