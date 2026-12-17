@@ -5,13 +5,13 @@ Skipped when the database is unreachable so the suite stays green.
 
 import unittest
 
+from dev_settings import demo_settings, dev_settings
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
 
 from learnguard_backend.api.app import create_app
 from learnguard_backend.db.session import create_session_factory
-
-from dev_settings import demo_settings, dev_settings
 
 TEST_DATABASE_URL = "postgresql://learnguard:learnguard@localhost:5432/learnguard"
 
@@ -50,6 +50,8 @@ def _one_of(factory, column: str) -> str:
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
 class AuditLogEndpointTests(unittest.TestCase):
+    client: TestClient
+    factory: sessionmaker[Session]
     @classmethod
     def setUpClass(cls) -> None:
         cls.client = TestClient(create_app(demo_settings(cls, TEST_DATABASE_URL)))

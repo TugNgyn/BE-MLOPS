@@ -52,7 +52,7 @@ class ReasoningBudgetTests(unittest.TestCase):
             )
         sent = provider.completion.call_args.kwargs
         self.assertEqual(sent["max_tokens"], 4996)  # 900 answer + 4096 reasoning tokens
-        self.assertEqual(sent["reasoning_effort"], "low")
+        self.assertEqual(sent["extra_body"], {"reasoning_effort": "low"})
         self.assertEqual(sent["response_format"], {"type": "json_object"})
         self.assertNotEqual(result[3], "fallback")
         self.assertTrue(result[1])

@@ -5,24 +5,32 @@ DB_CONTRACT.md v1.0 rev2, with confirmed-refresh UPDATE exception). Every predic
  ``audit_logs`` with the authenticated actor.
 """
 
+import asyncio
 import json
 import logging
 import re
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from learnguard_backend import __version__
 
 logger = logging.getLogger("learnguard_backend.api")
 from learnguard_backend.api import eval_runner
+from learnguard_backend.api.advisor_workflow import (
+    assigned_filter,
+    register_advisor_workflow,
+)
 from learnguard_backend.api.support_routes import register_support_routes
 from learnguard_backend.api.auth import (
     AuthenticationMiddleware,
@@ -31,13 +39,23 @@ from learnguard_backend.api.auth import (
     request_principal,
     validate_auth_settings,
 )
+from learnguard_backend.api.authorization import (
+    Authorization,
+    advisor_scope,
+    advisor_term,
+)
+from learnguard_backend.api.errors import install_database_error_handlers
+from learnguard_backend.api.feedback_loop import register_feedback_loop
+from learnguard_backend.api.insights import action_data, register_insights, risk_band
+from learnguard_backend.api.monitoring import register_monitoring
+from learnguard_backend.api.my_students import register_my_students
 from learnguard_backend.api.schemas import (
     CurrentUserResponse,
-    DecisionRequest,
     LoginRequest,
-    StudentListFilters,
     TokenResponse,
 )
+from learnguard_backend.api.work_board import register_work_board
+from learnguard_backend.db.entities import PREDICTION_STATUSES
 from learnguard_backend.db.models import (
     AuditLogEntry,
     AuditLogRecord,
@@ -47,7 +65,6 @@ from learnguard_backend.db.models import (
     DecisionRecord,
     LLMCallRecord,
     MLPredictionRecord,
-    UserRecord,
 )
 from learnguard_backend.db.repository import (
     PredictionPage,
@@ -59,9 +76,17 @@ from learnguard_backend.db.repository import (
     SQLLLMCallRepository,
     SQLMLPredictionRepository,
 )
-from learnguard_backend.observability import MetricsCollector, MetricsMiddleware
 from learnguard_backend.db.session import get_session_factory
-from learnguard_backend.db.entities import PREDICTION_STATUSES
+from learnguard_backend.observability import (
+    MetricsCollector,
+    MetricsMiddleware,
+    RequestContextMiddleware,
+)
+from learnguard_backend.services import monitoring_alerts
+from learnguard_backend.services.auto_assignment import (
+    assign_unassigned,
+    fill_person_mapping,
+)
 from learnguard_backend.services.briefs import (
     STATUS_FALLBACK_REVIEW,
     STATUS_GENERATED,
@@ -69,7 +94,6 @@ from learnguard_backend.services.briefs import (
     AdvisorBriefService,
     build_context,
 )
-from learnguard_backend.services.rescoring import RescoringService
 from learnguard_backend.services.class_statistics import ClassNotFound, build_class_statistics
 from learnguard_backend.services.admin_statistics import build_admin_statistics
 from learnguard_backend.services.chat import AdvisorChatService, chat_provenance
@@ -79,11 +103,14 @@ from learnguard_backend.services.chat_context import (
 )
 from learnguard_backend.services.guardrails import detect_prompt_injection
 from learnguard_backend.services.llm_faults import FaultInjectingLLM, UnconfiguredLLM
+from learnguard_backend.services.oulad_signals import warm_oulad_cache
+from learnguard_backend.services.rescoring import RescoringService
 from learnguard_backend.services.student_activity import (
     STUDENT_ACTIVITY_CUTOFF_DAY,
     build_student_activity,
     resolve_student_id,
 )
+from learnguard_backend.services.suggest_update import suggest_update
 from learnguard_backend.services.demo_control import (DemoChange, DemoControl, DemoLLMResolver, DemoOutageMiddleware, require_local)
 from learnguard_backend.settings import BackendSettings
 
@@ -141,6 +168,23 @@ class SignalOut(BaseModel):
     direction: str
 
 
+class LastContactOut(BaseModel):
+    at: str
+    status: str
+    channel: str
+    advisor_id: int
+    advisor_name: str
+
+
+class FactOut(BaseModel):
+    name: str
+    label: str
+    unit: str
+    value: float
+    class_median: float | None = None
+    class_size: int | None = None
+
+
 class PredictionOut(BaseModel):
     code_module: str
     code_presentation: str
@@ -160,6 +204,12 @@ class PredictionOut(BaseModel):
     features: dict[str, float | None] = Field(default_factory=dict)
     run_id: str
     scored_at: Any = None
+    # Action-first data (services/action_data.py).
+    reasons: list[str] = Field(default_factory=list)
+    last_contact: LastContactOut | None = None
+    facts: list[FactOut] = Field(default_factory=list)
+    # False: the three fields above could not be read; do not show them as "none".
+    action_data_available: bool = True
 
 
 class PredictionPageOut(BaseModel):
@@ -180,6 +230,10 @@ class ActivityWeekOut(BaseModel):
     to_day: int
     clicks: int
     days_active: int
+    class_p25: float | None = None
+    class_median: float | None = None
+    class_p75: float | None = None
+    class_median_days_active: float | None = None
 
 
 class ActivitySubmissionOut(BaseModel):
@@ -189,6 +243,7 @@ class ActivitySubmissionOut(BaseModel):
     score: int | None = None
     weight: int | None = None
     status: str  # submitted | not_submitted
+    class_median_score: float | None = None
 
 
 class ActivityCategoryOut(BaseModel):
@@ -196,10 +251,26 @@ class ActivityCategoryOut(BaseModel):
     clicks: int
 
 
+class ActivitySummaryOut(BaseModel):
+    clicks: int
+    class_median_clicks: float | None
+    days_active: int
+    class_median_days_active: float | None
+    avg_score: float | None
+    class_median_avg_score: float | None
+    submitted: int
+    due: int
+    class_median_submitted: float | None = None
+    class_median_days_since_active: float | None = None
+
+
 class PredictionActivityOut(BaseModel):
     # Raw OULAD behaviour stats for one student up to the day-27 cutoff
     # (matches ml-data CUTOFF_DAY) — rendered by the Student Profile cards.
     cutoff_day: int
+    class_size: int = 0
+    days: list[ActivityDayOut] = Field(default_factory=list)
+    summary: ActivitySummaryOut | None = None
     daily: list[ActivityDayOut] = Field(default_factory=list)
     weeks: list[ActivityWeekOut] = Field(default_factory=list)
     submissions: list[ActivitySubmissionOut] = Field(default_factory=list)
@@ -362,6 +433,10 @@ class ChatMessageSendRequest(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
 
 
+class SuggestUpdateRequest(BaseModel):
+    advisor_note: str = Field(min_length=1, max_length=2000)
+
+
 class ChatMessageOut(BaseModel):
     message_id: int
     session_id: int
@@ -379,6 +454,7 @@ class ChatFinalizeBriefRequest(BaseModel):
 class DependencyHealth(BaseModel):
     database: str
     llm: str
+    oulad_cache: str = "ready"
 
 
 class HealthResponse(BaseModel):
@@ -439,6 +515,7 @@ class AuditLogListOut(BaseModel):
     logs: list[AuditLogOut]
     total: int
     limit: int
+    offset: int = 0
     actions: list[str] = Field(default_factory=list)
     entities: list[str] = Field(default_factory=list)
 
@@ -644,7 +721,86 @@ def create_app(
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    _session_factory: sessionmaker[Session] | None = None
+    if settings.database_url:
+        _session_factory = get_session_factory(settings)
+
+    def reconcile_assignments() -> None:
+        if _session_factory is not None:
+            with _session_factory.begin() as session:
+                assign_unassigned(session, settings.current_presentation)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async def warm_cache() -> None:
+            try:
+                await asyncio.to_thread(warm_oulad_cache, settings.oulad_data_dir)
+            except Exception:  # Missing data must not prevent startup.
+                logger.exception("OULAD cache warm-up failed")
+                _app.state.oulad_cache = "unavailable"
+            else:
+                _app.state.oulad_cache = "ready"
+
+        async def reconcile_periodically() -> None:
+            while True:
+                await asyncio.sleep(30)
+                try:
+                    await asyncio.to_thread(reconcile_assignments)
+                except SQLAlchemyError:
+                    logger.exception("Automatic advisor assignment failed")
+
+        async def evaluate_alerts_periodically() -> None:
+            while True:
+                await asyncio.sleep(settings.monitoring_alert_interval_seconds)
+                try:
+                    await asyncio.to_thread(monitoring_alerts.run, settings, _session_factory)
+                except Exception:  # monitoring must never stop the API
+                    logger.exception("Periodic monitoring alert evaluation failed")
+
+        task = None
+        if _session_factory is not None and settings.oulad_data_dir:
+            try:
+                def fill_mapping() -> None:
+                    assert _session_factory is not None
+                    with _session_factory.begin() as session:
+                        fill_person_mapping(session, settings.oulad_data_dir)
+                await asyncio.to_thread(fill_mapping)
+            except (SQLAlchemyError, OSError, ValueError, KeyError):
+                logger.exception("Student mapping initialization failed")
+                raise
+        if settings.auto_assignment_enabled and _session_factory is not None:
+            try:
+                await asyncio.to_thread(reconcile_assignments)
+            except SQLAlchemyError:
+                logger.exception("Initial automatic advisor assignment failed")
+            task = asyncio.create_task(reconcile_periodically())
+        _app.state.oulad_cache = "warming" if settings.oulad_data_dir else "ready"
+        warm_task = asyncio.create_task(warm_cache()) if settings.oulad_data_dir else None
+        alerts_task = (
+            asyncio.create_task(evaluate_alerts_periodically())
+            if _session_factory is not None and settings.monitoring_alert_interval_seconds > 0
+            else None
+        )
+        try:
+            yield
+        finally:
+            if alerts_task is not None:
+                alerts_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await alerts_task
+            if warm_task is not None:
+                warm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await warm_task
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    authorization = Authorization(_session_factory, settings.current_presentation)
     app = FastAPI(
+        lifespan=lifespan,
+        dependencies=[Depends(authorization.authorize)],
         title=API_TITLE,
         description=API_DESCRIPTION,
         version=__version__,
@@ -653,6 +809,7 @@ def create_app(
         openapi_url="/openapi.json" if settings.docs_enabled else None,
     )
     app.state.settings = settings
+    app.state.oulad_cache = "ready"
     metrics = MetricsCollector()
     for status in ("ok", "validation_failed", "api_error"):
         for operation in ("brief", "chat", "finalize"):
@@ -673,11 +830,6 @@ def create_app(
             settings.active_llm_fault_mode,
         )
 
-    _session_factory: sessionmaker[Session] | None = None
-    if settings.database_url:
-        _session_factory = get_session_factory(settings)
-
-    register_support_routes(app, _session_factory)
     auth = AuthenticationService(settings, _session_factory)
     app.add_middleware(AuthenticationMiddleware, auth=auth)
     if demo_control is not None:
@@ -713,12 +865,23 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
-        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        expose_headers=["Content-Disposition", "X-Request-ID"],
         max_age=600,
     )
     # Added last so it is outermost and also counts auth rejections.
     app.add_middleware(MetricsMiddleware, metrics=metrics)
+    app.add_middleware(RequestContextMiddleware)
+    install_database_error_handlers(app)
+    app.add_exception_handler(StarletteHTTPException, authorization.handle_http_error)
+    register_advisor_workflow(app, _session_factory, settings.current_presentation, settings.demo_clock)
+    register_my_students(app, settings, _session_factory)
+    register_work_board(app, settings, _session_factory)
+    register_insights(app, settings, _session_factory)
+    register_feedback_loop(app, settings, _session_factory)
+    register_monitoring(app, settings, _session_factory)
+    register_support_routes(app, _session_factory)
 
     @app.post("/auth/login", response_model=TokenResponse, tags=["auth"])
     def login(body: LoginRequest, request: Request) -> TokenResponse:
@@ -944,6 +1107,7 @@ def create_app(
             version=__version__,
             dependencies=DependencyHealth(
                 database=database,
+                oulad_cache=app.state.oulad_cache,
                 llm=(
                     CONFIGURED
                     if settings.llm_api_key or settings.llm_fallback_model
@@ -1087,7 +1251,11 @@ def create_app(
         ] = None,
         limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
         offset: Annotated[int, Query(ge=0)] = 0,
+        assigned: Annotated[
+            str | None, Query(description="'me': only students assigned to me")
+        ] = None,
     ) -> PredictionPageOut:
+        assigned_to = assigned_filter(assigned, actor)
         prediction_repo, audit_repo = _repositories()
         try:
             page: PredictionPage = prediction_repo.list(
@@ -1097,6 +1265,8 @@ def create_app(
                 order_by=order or order_by,
                 limit=limit,
                 offset=offset,
+                assigned_to=assigned_to,
+                term=advisor_term(actor, settings.current_presentation),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1112,16 +1282,61 @@ def create_app(
                     "order_by": order_by,
                     "limit": limit,
                     "offset": offset,
+                    "assigned": assigned,
                     "returned": len(page.items),
                 },
             )
         )
-        return PredictionPageOut(
-            items=[_to_out(item) for item in page.items],
+        result = PredictionPageOut(
+            items=_with_action_data(page.items, actor),
             total=page.total,
             limit=page.limit,
             offset=page.offset,
         )
+        return _advisor_prediction_response(result, actor)
+
+    def _advisor_prediction_response(result, actor):
+        if actor.role != "advisor":
+            return result
+        data = result.model_dump(mode="json")
+        items = data.get("items", [data])
+        for item in items:
+            band = risk_band(item.get("risk_score"), item.get("threshold")) if item["status"] == "scored" else "unknown"
+            item["risk_level"] = {"at_or_above_threshold": "Cao", "near_threshold": "Trung bình",
+                                  "below_threshold": "Thấp", "unknown": "Cần xem xét thủ công"}[band]
+            for field in ("risk_score", "threshold", "uncertainty", "model_version", "snapshot_version",
+                          "top_signals", "run_id", "predicted_label", "split"):
+                item.pop(field, None)
+        return JSONResponse(data)
+
+    def _with_action_data(records, actor) -> list[PredictionOut]:
+        assert _session_factory is not None  # records were read through it
+        try:
+            with _session_factory() as session:
+                data = action_data(
+                    session, list(records), user_id=actor.user_id,
+                    window_days=settings.priority_contacted_suppress_days,
+                )
+        except SQLAlchemyError as exc:
+            # The queue and profile must keep working without these extras.
+            logging.getLogger("learnguard_backend.api").warning(
+                "[ACTION_DATA] unavailable (%s)", type(exc).__name__
+            )
+            return [
+                _to_out(record).model_copy(update={"action_data_available": False})
+                for record in records
+            ]
+        return [
+            _to_out(record).model_copy(update={
+                "reasons": extra["reasons"],
+                "last_contact": (LastContactOut(**extra["last_contact"])
+                                 if extra["last_contact"] else None),
+                "facts": [FactOut(**fact) for fact in extra["facts"]],
+            })
+            for record in records
+            for extra in (data[(record.code_module, record.code_presentation,
+                                record.student_key)],)
+        ]
 
     def _current_brief_out(row):
         result = _to_brief_out(row)
@@ -1173,7 +1388,9 @@ def create_app(
         ] = None,
         code_module: Annotated[str | None, Query(max_length=8)] = None,
         code_presentation: Annotated[str | None, Query(max_length=8)] = None,
+        assigned: str | None = None,
     ) -> PredictionStatsOut:
+        assigned_to = assigned_filter(assigned, actor)
         prediction_repo, audit_repo = _repositories()
         try:
             stats: PredictionStats = prediction_repo.stats(
@@ -1181,6 +1398,8 @@ def create_app(
                 code_module=code_module,
                 code_presentation=code_presentation,
                 threshold=None,
+                assigned_to=assigned_to,
+                term=advisor_term(actor, settings.current_presentation),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1235,7 +1454,7 @@ def create_app(
                 },
             )
         )
-        return _to_out(record)
+        return _advisor_prediction_response(_with_action_data([record], actor)[0], actor)
 
     def _rescoring():
         _repositories()  # shared database readiness check
@@ -1275,14 +1494,20 @@ def create_app(
         _, audit_repo = _repositories()
         # student_key is one-way sha256: reverse-map by hashing every
         # id_student enrolled in this presentation (student_keys.py).
-        id_student = resolve_student_id(
-            data_dir, code_module, code_presentation, student_key
-        )
-        if id_student is None:
-            raise HTTPException(status_code=404, detail="student_not_found")
-        activity = build_student_activity(
-            data_dir, code_module, code_presentation, id_student
-        )
+        try:
+            id_student = resolve_student_id(
+                data_dir, code_module, code_presentation, student_key
+            )
+            if id_student is None:
+                raise HTTPException(status_code=404, detail="student_not_found")
+            activity = build_student_activity(
+                data_dir, code_module, code_presentation, id_student
+            )
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail={
+                "code": "ACTIVITY_DATA_UNAVAILABLE",
+                "message": "Dữ liệu hoạt động hiện không khả dụng.",
+            }) from exc
         audit_repo.append(
             _audit_event(
                 actor,
@@ -1293,12 +1518,12 @@ def create_app(
                     "code_presentation": code_presentation,
                     "cutoff_day": STUDENT_ACTIVITY_CUTOFF_DAY,
                     "total_clicks": sum(
-                        week["clicks"] for week in activity["weeks"]
+                        week["clicks"] for week in activity["weeks"]  # type: ignore[attr-defined]
                     ),
                 },
             )
         )
-        return PredictionActivityOut(**activity)
+        return PredictionActivityOut(**activity)  # type: ignore[arg-type]
 
     @app.get(
         "/predictions/by-student/{student_key}",
@@ -1316,6 +1541,8 @@ def create_app(
         try:
             page = prediction_repo.list(
                 student_key=student_key, order_by="scored_at",
+                assigned_to=advisor_scope(actor),
+                term=advisor_term(actor, settings.current_presentation),
                 limit=limit, offset=offset,
             )
         except ValueError as exc:
@@ -1328,12 +1555,13 @@ def create_app(
                 payload={"returned": len(page.items)},
             )
         )
-        return PredictionPageOut(
-            items=[_to_out(item) for item in page.items],
+        result = PredictionPageOut(
+            items=_with_action_data(page.items, actor),
             total=page.total,
             limit=limit,
             offset=offset,
         )
+        return _advisor_prediction_response(result, actor)
 
     @app.post(
         "/briefs/generate",
@@ -1342,6 +1570,7 @@ def create_app(
         summary="Generate (or regenerate) an advisor brief for one prediction",
     )
     def generate_brief(body: BriefGenerateRequest, actor: Actor) -> BriefOut:
+        authorization.require_student(actor, body.code_module, body.code_presentation, body.student_key)
         logger.info(
             "[API BRIEF] POST /briefs/generate: %s/%s/%s (llm_configured=%s)",
             body.code_module,
@@ -1377,7 +1606,7 @@ def create_app(
         if active is not None:
             # Regenerate: version+1 on the same brief row (mock behaviour).
             row = brief_repo.bump_version(
-                active.brief_id, active.version + 1, content, citations,
+                active.brief_id, active.version + 1, content, citations,  # type: ignore[arg-type]
                 created_by=actor.user_id,
             )
         else:
@@ -1601,6 +1830,7 @@ def create_app(
         body: ChatSessionCreateRequest,
         actor: Actor,
     ) -> ChatSessionOut:
+        authorization.require_student(actor, body.code_module, body.code_presentation, body.student_key)
         logger.info(
             "[API CHAT] POST /briefs/chat/sessions: student=%s (%s-%s)",
             body.student_key,
@@ -1769,6 +1999,22 @@ def create_app(
 
         return _to_chat_message_out(assistant_msg)
 
+    @app.post("/briefs/chat/sessions/{session_id}/suggest-update", tags=["advisor", "chat"])
+    def suggest_chat_update(
+        session_id: int, body: SuggestUpdateRequest, actor: Actor
+    ) -> dict[str, Any]:
+        if actor.role != "advisor":
+            raise HTTPException(status_code=403, detail="forbidden")
+        chat_repo, _, _, _ = _chat_repositories()
+        _owned_chat_session(chat_repo, session_id, actor)
+        if detect_prompt_injection(body.advisor_note):
+            raise HTTPException(status_code=400, detail=INJECTION_REFUSAL)
+        try:
+            llm = chat_service._llm_service()
+        except Exception:  # noqa: BLE001 - provider initialization may fail
+            llm = None
+        return suggest_update(body.advisor_note, llm)
+
     @app.post(
         "/briefs/chat/sessions/{session_id}/finalize-brief",
         response_model=BriefOut,
@@ -1825,7 +2071,7 @@ def create_app(
         )
         if active is not None:
             saved_brief = brief_repo.bump_version(
-                active.brief_id, active.version + 1, content, citations,
+                active.brief_id, active.version + 1, content, citations,  # type: ignore[arg-type]
                 created_by=actor.user_id,
             )
         else:
@@ -1889,6 +2135,11 @@ def create_app(
         entity: Annotated[
             str | None, Query(max_length=64, description="Exact entity filter")
         ] = None,
+        user_id: Annotated[int | None, Query(gt=0)] = None,
+        student_key: Annotated[str | None, Query(max_length=16)] = None,
+        from_time: Annotated[datetime | None, Query(alias="from")] = None,
+        to_time: Annotated[datetime | None, Query(alias="to")] = None,
+        offset: Annotated[int, Query(ge=0)] = 0,
     ) -> AuditLogListOut:
         if _session_factory is None:
             raise HTTPException(
@@ -1905,13 +2156,16 @@ def create_app(
                 ),
             )
         audit_repo = SQLAuditLogRepository(_session_factory)
-        page = audit_repo.list_logs(limit=limit, action=action, entity=entity)
+        page = audit_repo.list_logs(limit=limit, action=action, entity=entity, user_id=user_id,
+                                    student_key=student_key, from_time=from_time, to_time=to_time,
+                                    offset=offset)
         # Deliberately NOT audited: reading the audit trail must not add
         # noise to the trail itself.
         return AuditLogListOut(
             logs=[_to_audit_out(entry) for entry in page.items],
             total=page.total,
             limit=limit,
+            offset=offset,
             actions=audit_repo.distinct_actions(),
             entities=audit_repo.distinct_entities(),
         )
@@ -2067,7 +2321,7 @@ def _to_brief_out(record: BriefRecord) -> BriefOut:
     created_at = record.created_at
     raw_edited_at = content.get("edited_at")
     return BriefOut(
-        brief_id=record.brief_id,
+        brief_id=record.brief_id,  # type: ignore[arg-type]
         code_module=record.code_module,
         code_presentation=record.code_presentation,
         student_key=record.student_key,
@@ -2137,15 +2391,11 @@ def _validated_brief_edits(body: dict[str, Any]) -> dict[str, Any]:
 
     if "reasons" in body:
         raw_reasons = body["reasons"]
-        if not isinstance(raw_reasons, list):
-            errors.append("reasons must be a list of {text, evidence_features}")
-        elif any(
+        if not isinstance(raw_reasons, list) or any(
             not isinstance(item, dict) or not isinstance(item.get("text"), str)
             for item in raw_reasons
         ):
-            errors.append(
-                "reasons must be a list of {text, evidence_features}"
-            )
+            errors.append("reasons must be a list of {text, evidence_features}")
         else:
             updates["reasons"] = [
                 {
@@ -2179,37 +2429,6 @@ def _validated_brief_edits(body: dict[str, Any]) -> dict[str, Any]:
             detail="invalid_edit_payload: " + "; ".join(errors),
         )
     return updates
-
-
-class PredictionController:
-    def list_students(self, filters: StudentListFilters) -> list[MLPredictionRecord]:
-        """TODO: return paginated predictions for an advisor's review queue."""
-        raise NotImplementedError
-
-    def get_student(
-        self, code_module: str, code_presentation: str, student_key: str
-    ) -> MLPredictionRecord:
-        """TODO: return a prediction detail and safe display metadata."""
-        raise NotImplementedError
-
-
-class BriefController:
-    def generate(
-        self, code_module: str, code_presentation: str, student_key: str,
-        actor: UserRecord,
-    ) -> BriefRecord:
-        """TODO: request an M8 draft and persist a new brief version."""
-        raise NotImplementedError
-
-    def edit(self, brief_id: int, content: dict[str, Any],
-             actor: UserRecord) -> BriefRecord:
-        """TODO: save edits as a new immutable brief version."""
-        raise NotImplementedError
-
-    def decide(self, brief_id: int, request: DecisionRequest,
-               actor: UserRecord) -> BriefRecord:
-        """TODO: persist advisor accept/reject and feedback."""
-        raise NotImplementedError
 
 
 class LearnGuardApi:

@@ -3,12 +3,18 @@ import json
 import unittest
 import uuid
 from types import SimpleNamespace
+
 from fastapi.testclient import TestClient
-from sqlalchemy import text
-from learnguard_backend.api.app import create_app
 from passlib.hash import bcrypt
-from learnguard_backend.db.models import UserRecord, ChatMessageRecord
-from learnguard_backend.db.repository import SQLUserRepository, SQLMLPredictionRepository, SQLChatRepository
+from sqlalchemy import text
+
+from learnguard_backend.api.app import create_app
+from learnguard_backend.db.models import ChatMessageRecord, UserRecord
+from learnguard_backend.db.repository import (
+    SQLChatRepository,
+    SQLMLPredictionRepository,
+    SQLUserRepository,
+)
 from learnguard_backend.db.session import create_session_factory
 from learnguard_backend.settings import BackendSettings
 
@@ -19,12 +25,13 @@ class AuthenticatedWorkflowTests(unittest.TestCase):
         factory = create_session_factory(DSN)
         try:
             with factory() as session: session.execute(text('SELECT 1'))
-        except Exception: self.skipTest('test PostgreSQL unavailable')
+        except Exception:  # noqa: BLE001
+            self.skipTest('test PostgreSQL unavailable')
         users = SQLUserRepository(factory)
         email = f'test-{uuid.uuid4().hex}@example.test'
         users.seed([UserRecord(None, email, 'Test advisor', 'advisor', bcrypt.using(rounds=4).hash('test-workflow-password'))], force=False)
         user = users.find_by_email(email)
-        record = SQLMLPredictionRepository(factory).list(status='scored', limit=1, offset=10).items[0]
+        record = SQLMLPredictionRepository(factory).list(status='scored', code_presentation='2014B', limit=1, offset=10).items[0]
         ref = {k: getattr(record, k) for k in ('code_module', 'code_presentation', 'student_key')}
         feature = json.loads(record.top_signals_json)[0]['feature_name']
         calls = []
@@ -38,6 +45,12 @@ class AuthenticatedWorkflowTests(unittest.TestCase):
         client = TestClient(create_app(BackendSettings(database_url=DSN, jwt_secret='workflow-test-secret-at-least-32-characters'),
                                       llm_service=SimpleNamespace(complete=complete)))
         brief_id = sid = None
+        with factory.begin() as session:
+            session.execute(text(
+                "INSERT INTO advisor_assignments "
+                "(code_module, code_presentation, student_key, advisor_id, assigned_by, assigned_at) "
+                "VALUES (:code_module, :code_presentation, :student_key, :actor, :actor, now())"
+            ), {**ref, "actor": user.user_id})
         try:
             login = client.post('/auth/login', json={'email': email, 'password': 'test-workflow-password'})
             self.assertEqual(login.status_code, 200)
@@ -78,5 +91,7 @@ class AuthenticatedWorkflowTests(unittest.TestCase):
                         session.execute(text(f'DELETE FROM {table} WHERE brief_id=:id'), {'id': brief_id})
                     session.execute(text('DELETE FROM briefs WHERE brief_id=:id'), {'id': brief_id})
                 session.execute(text('DELETE FROM audit_logs WHERE user_id=:id'), {'id': user.user_id})
+                session.execute(text("DELETE FROM advisor_assignments WHERE advisor_id=:id"),
+                                {"id": user.user_id})
                 session.execute(text('DELETE FROM users WHERE user_id=:id'), {'id': user.user_id})
                 session.execute(text("DELETE FROM llm_calls WHERE model='fake-provider' AND brief_id IS NULL"))

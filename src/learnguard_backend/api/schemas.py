@@ -5,8 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, SecretStr
 
-
-Role = Literal["advisor", "admin"]
+Role = Literal["advisor", "admin", "manager"]
 
 
 class LoginRequest(BaseModel):

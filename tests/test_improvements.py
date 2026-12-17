@@ -1,16 +1,12 @@
 """Regression tests for authorization, grounding and LLM observability."""
 import json
 import unittest
-from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from fastapi.testclient import TestClient
-from jose import jwt
-from learnguard_backend.api.app import create_app, _cited_evidence, _overall_status
-from learnguard_backend.db.models import UserRecord
+
+from learnguard_backend.api.app import _cited_evidence, _overall_status
 from learnguard_backend.services.briefs import AdvisorBriefService, brief_prompt
 from learnguard_backend.services.chat import AdvisorChatService
-from learnguard_backend.settings import BackendSettings
 
 SECRET = 'test-secret-for-jwt-not-for-deployment-123456'
 

@@ -6,15 +6,15 @@ Skipped when the database is unreachable so the suite stays green.
 import csv
 import unittest
 from pathlib import Path
+from typing import Any
 
+from dev_settings import demo_settings, dev_settings
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from learnguard_backend.api.app import create_app
 from learnguard_backend.db.session import create_session_factory
 from learnguard_backend.services.student_keys import pseudonymous_key
-
-from dev_settings import demo_settings, dev_settings
 
 TEST_DATABASE_URL = "postgresql://learnguard:learnguard@localhost:5432/learnguard"
 
@@ -37,6 +37,8 @@ DB_AVAILABLE = _database_available()
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
 class PredictionEndpointTests(unittest.TestCase):
+    client: TestClient
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.client = TestClient(create_app(demo_settings(cls, TEST_DATABASE_URL)))
@@ -110,6 +112,8 @@ class PredictionEndpointTests(unittest.TestCase):
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
 class PredictionStatsEndpointTests(unittest.TestCase):
+    client: TestClient
+
     """GET /predictions/stats: dashboard stat cards against the demo DB."""
 
     @classmethod
@@ -306,6 +310,10 @@ def _expected_submissions(
     "demo PostgreSQL or OULAD dataset not available",
 )
 class PredictionActivityEndpointTests(unittest.TestCase):
+    client: TestClient
+    item: dict[str, Any]
+    activity_url: str
+
     """GET /predictions/{module}/{presentation}/{student_key}/activity."""
 
     @classmethod
@@ -447,6 +455,8 @@ class PredictionActivityEndpointTests(unittest.TestCase):
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
 class RiskScoreTieredRankingTests(unittest.TestCase):
+    client: TestClient
+
     """Hàng đợi ưu tiên điểm đáng tin cậy: scored trước, manual_review,
     rồi insufficient_data (điểm ngoại suy trên dữ liệu impute) — nhóm
     thiếu dữ liệu không được chiếm đầu bảng."""

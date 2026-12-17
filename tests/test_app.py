@@ -2,11 +2,10 @@
 
 import unittest
 
+from dev_settings import dev_settings
 from fastapi.testclient import TestClient
 
 from learnguard_backend.api.app import API_TITLE, create_app
-
-from dev_settings import dev_settings
 
 
 class HealthEndpointTests(unittest.TestCase):

@@ -2,19 +2,19 @@
 
 ML_RESCORE_TEST_PG_DSN=postgresql+psycopg://rescore_test:rescore_test@127.0.0.1:55439/rescore_test
 """
-from concurrent.futures import ThreadPoolExecutor
 import os
-from pathlib import Path
 import subprocess
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
-
 from test_rescoring import KEY, RescoringTests
+
 from learnguard_backend.db.entities import Base
 
 

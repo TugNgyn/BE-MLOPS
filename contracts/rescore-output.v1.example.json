@@ -1,0 +1,17 @@
+{
+  "code_module": "AAA",
+  "code_presentation": "2014B",
+  "student_key": "0000000000000000",
+  "split": "validation",
+  "risk_score": 0.75,
+  "predicted_label": 1,
+  "threshold": 0.5,
+  "uncertainty": 0.5,
+  "status": "scored",
+  "review_reason": null,
+  "model_version": "example-model-version",
+  "snapshot_version": "example-snapshot-version",
+  "cutoff_day": 27,
+  "top_signals_json": "[]",
+  "features_json": "{}"
+}

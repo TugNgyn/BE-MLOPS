@@ -24,9 +24,14 @@ day 27 (end of week 4, inclusive — ``ml-data/src/learnguard/settings.py``
 
 import csv
 import mmap
+import threading
+from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
+from statistics import median
+from typing import Any, cast
 
 from learnguard_backend.services.student_keys import pseudonymous_key
 
@@ -46,6 +51,54 @@ _ACTIVITY_WEEK_BUCKETS: tuple[tuple[str, int, int], ...] = (
 
 _ACTIVITY_BREAKDOWN_TOP = 6
 _PRE_START_MIN_DAY = -14
+_LOCK_GUARD = threading.Lock()
+_KEY_LOCKS: dict[tuple[Any, ...], threading.Lock] = {}
+
+
+def _lock_for(key: tuple[Any, ...]) -> threading.Lock:
+    with _LOCK_GUARD:
+        lock = _KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _KEY_LOCKS[key] = lock
+        return lock
+
+
+def _file_stamp(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+@lru_cache(maxsize=64)
+def _cached_assessment_days(
+    folder: str, code_module: str, code_presentation: str, stamp: tuple[int, int]
+) -> tuple[int, ...]:
+    with _iter_csv(Path(folder) / "assessments.csv") as reader:
+        days = {
+            _parse_int(row.get("date")) for row in reader
+            if row.get("code_module") == code_module
+            and row.get("code_presentation") == code_presentation
+        }
+    return tuple(sorted(day for day in days if day is not None))
+
+
+def assessment_days(data_dir: str, code_module: str, code_presentation: str) -> list[int]:
+    """Return scheduled assessment days for a presentation when OULAD is available."""
+    if not data_dir:
+        return []
+    path = Path(data_dir) / "assessments.csv"
+    try:
+        folder = str(Path(data_dir).resolve())
+        stamp = _file_stamp(path)
+        if stamp == (0, 0):
+            return []
+        with _lock_for(("assessment_days", folder, code_module, code_presentation, stamp)):
+            return list(_cached_assessment_days(folder, code_module, code_presentation, stamp))
+    except OSError:
+        return []
 
 
 def _parse_int(raw: str | None) -> int | None:
@@ -163,6 +216,41 @@ def _iter_vle_rows_for_student(
                 yield from _scan_prefix_rows(view, prefix, lo, hi)
 
 
+@lru_cache(maxsize=64)
+def _cached_student_map(
+    folder: str,
+    code_module: str,
+    code_presentation: str,
+    stamp: tuple[int, int],
+) -> dict[str, int]:
+    path = Path(folder) / "studentInfo.csv"
+    mapping: dict[str, int] = {}
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None) or []
+        try:
+            i_module = header.index("code_module")
+            i_presentation = header.index("code_presentation")
+            i_student = header.index("id_student")
+        except ValueError:
+            return mapping
+        widest = max(i_module, i_presentation, i_student)
+        for row in reader:
+            if len(row) <= widest:
+                continue
+            if (
+                row[i_module] != code_module
+                or row[i_presentation] != code_presentation
+            ):
+                continue
+            id_student = _parse_int(row[i_student])
+            if id_student is None:
+                continue
+            key = pseudonymous_key(code_module, code_presentation, id_student)
+            mapping.setdefault(key, id_student)
+    return mapping
+
+
 def resolve_student_id(
     data_dir: Path,
     code_module: str,
@@ -176,110 +264,104 @@ def resolve_student_id(
     (code_module, code_presentation) and compare. Returns ``None`` when no
     student in the presentation matches (-> 404 student_not_found).
     """
-    path = data_dir / "studentInfo.csv"
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.reader(handle)
-        header = next(reader, None) or []
-        try:
-            i_module = header.index("code_module")
-            i_presentation = header.index("code_presentation")
-            i_student = header.index("id_student")
-        except ValueError:
-            return None
-        widest = max(i_module, i_presentation, i_student)
-        for row in reader:
-            if len(row) <= widest:
-                continue
-            if (
-                row[i_module] != code_module
-                or row[i_presentation] != code_presentation
-            ):
-                continue
-            id_student = _parse_int(row[i_student])
-            if id_student is None:
-                continue
-            if (
-                pseudonymous_key(code_module, code_presentation, id_student)
-                == student_key
-            ):
-                return id_student
-    return None
+    folder = str(data_dir.resolve())
+    stamp = _file_stamp(data_dir / "studentInfo.csv")
+    with _lock_for(("student_map", folder, code_module, code_presentation, stamp)):
+        mapping = _cached_student_map(folder, code_module, code_presentation, stamp)
+    return mapping.get(student_key)
 
 
-def build_student_activity(
-    data_dir: Path,
-    code_module: str,
-    code_presentation: str,
-    id_student: int,
-) -> dict[str, object]:
-    """Build the /activity payload for one student from the raw CSVs."""
-    cutoff = STUDENT_ACTIVITY_CUTOFF_DAY
+_CLASS_STATS_FILES = (
+    "studentInfo.csv",
+    "vle.csv",
+    "studentVle.csv",
+    "assessments.csv",
+    "studentAssessment.csv",
+)
 
-    # --- vle.csv: id_site -> activity_type (forum/resource/quiz/...) for
-    # this presentation, used to categorise clicks.
+
+@lru_cache(maxsize=32)
+def _cached_class_statistics(
+    folder: str,
+    module: str,
+    presentation: str,
+    stamp: tuple[tuple[int, int], ...],
+) -> dict:
+    """Aggregate enrolled students once per presentation, including inactive students."""
+    data_dir = Path(folder)
+    with _iter_csv(data_dir / "studentInfo.csv") as reader:
+        students = {
+            student for row in reader
+            if row.get("code_module") == module and row.get("code_presentation") == presentation
+            if (student := _parse_int(row.get("id_student"))) is not None
+        }
+    activity: dict[int, dict[int, int]] = {student: {} for student in students}
+    categories: dict[int, dict[str, int]] = {student: {} for student in students}
     site_types: dict[str, str] = {}
     with _iter_csv(data_dir / "vle.csv") as reader:
         for row in reader:
-            if (
-                row.get("code_module") != code_module
-                or row.get("code_presentation") != code_presentation
-            ):
+            if row.get("code_module") != module or row.get("code_presentation") != presentation:
                 continue
             id_site = (row.get("id_site") or "").strip()
             activity_type = (row.get("activity_type") or "").strip()
             if id_site and activity_type:
                 site_types[id_site] = activity_type
+    path = data_dir / "studentVle.csv"
+    with path.open("rb") as handle:
+        if path.stat().st_size:
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
+                block = _presentation_block(view, module, presentation)
+                lo, hi = block if block is not None else (0, len(view))
+                prefix = f'"{module}","{presentation}",'.encode()
+                for row in _scan_prefix_rows(view, prefix, lo, hi):
+                    if len(row) < 6:
+                        continue
+                    student, day, clicks = (_parse_int(row[i]) for i in (2, 4, 5))
+                    if (
+                        student in activity
+                        and day is not None
+                        and clicks is not None
+                        and clicks > 0
+                        and _PRE_START_MIN_DAY <= day <= STUDENT_ACTIVITY_CUTOFF_DAY
+                    ):
+                        daily = activity[student]
+                        daily[day] = daily.get(day, 0) + clicks
+                        category = site_types.get(row[3].strip())
+                        if category:
+                            by_type = categories[student]
+                            by_type[category] = by_type.get(category, 0) + clicks
 
-    # --- studentVle.csv: one row PER USE of a site (sum_click accumulates).
-    # Fast byte-prefix scan — the file is ~450MB / 10.6M rows.
-    clicks_by_day: dict[int, int] = {}
-    clicks_by_type: dict[str, int] = {}
-    vle_path = data_dir / "studentVle.csv"
-    for row in _iter_vle_rows_for_student(
-        vle_path, code_module, code_presentation, id_student
-    ):
-        # Row: [code_module, code_presentation, id_student, id_site, date,
-        # sum_click] — module/presentation/id_student already matched by the
-        # line prefix.
-        if len(row) < 6:
-            continue
-        day = _parse_int(row[4])
-        clicks = _parse_int(row[5])
-        if day is None or clicks is None or clicks <= 0:
-            continue
-        if day < _PRE_START_MIN_DAY or day > cutoff:
-            continue
-        clicks_by_day[day] = clicks_by_day.get(day, 0) + clicks
-        category = site_types.get(row[3].strip())
-        if category:
-            clicks_by_type[category] = clicks_by_type.get(category, 0) + clicks
+    assessments_meta: list[dict[str, object]] = []
+    with _iter_csv(data_dir / "assessments.csv") as reader:
+        for row in reader:
+            if row.get("code_module") != module or row.get("code_presentation") != presentation:
+                continue
+            assessment_day = _parse_int(row.get("date"))
+            if assessment_day is None or assessment_day > STUDENT_ACTIVITY_CUTOFF_DAY:
+                continue
+            assessments_meta.append(
+                {
+                    "id_assessment": (row.get("id_assessment") or "").strip(),
+                    "assessment_type": (row.get("assessment_type") or "").strip(),
+                    "assessment_day": assessment_day,
+                    "weight": _parse_int(row.get("weight")),
+                }
+            )
+    assessments_meta.sort(key=lambda item: cast(int, item["assessment_day"]))
+    assessments_by_id: dict[str, int] = {
+        cast(str, item["id_assessment"]): cast(int, item["assessment_day"])
+        for item in assessments_meta
+        if 0 <= cast(int, item["assessment_day"]) <= STUDENT_ACTIVITY_CUTOFF_DAY
+    }
+    all_assessment_ids = {cast(str, item["id_assessment"]) for item in assessments_meta}
 
-    weeks: list[dict[str, object]] = []
-    for label, from_day, to_day in _ACTIVITY_WEEK_BUCKETS:
-        bucket = {
-            day: clicks
-            for day, clicks in clicks_by_day.items()
-            if from_day <= day <= to_day
-        }
-        weeks.append(
-            {
-                "label": label,
-                "from_day": from_day,
-                "to_day": to_day,
-                "clicks": sum(bucket.values()),
-                # days_active = DISTINCT days with sum_click > 0 in bucket.
-                "days_active": sum(1 for clicks in bucket.values() if clicks > 0),
-            }
-        )
-
-    # --- studentAssessment.csv: this student's submissions (score may be
-    # blank -> None). Keyed by id_assessment; assessments are per-presentation
-    # so cross-module rows in this dict are never looked up. csv.reader with
-    # index access — DictReader costs ~0.8s over the 174k-row file.
-    submissions_by_assessment: dict[str, tuple[int | None, int | None]] = {}
-    with (data_dir / "studentAssessment.csv").open(
-        "r", encoding="utf-8", newline=""
-    ) as handle:
+    all_student_submissions: dict[int, dict[str, tuple[int | None, int | None]]] = {
+        student: {} for student in students
+    }
+    scores: dict[str, list[int]] = {key: [] for key in assessments_by_id}
+    student_scores: dict[int, list[int]] = {student: [] for student in students}
+    student_submissions: dict[int, set[str]] = {student: set() for student in students}
+    with (data_dir / "studentAssessment.csv").open("r", encoding="utf-8", newline="") as handle:
         reader = csv.reader(handle)
         header = next(reader, None) or []
         try:
@@ -292,44 +374,229 @@ def build_student_activity(
         if i_assessment >= 0 and i_student >= 0:
             widest = max(i_assessment, i_student, i_submitted, i_score)
             for row in reader:
-                if len(row) <= widest or _parse_int(row[i_student]) != id_student:
+                if len(row) <= widest:
                     continue
-                submissions_by_assessment[row[i_assessment].strip()] = (
-                    _parse_int(row[i_submitted]) if i_submitted >= 0 else None,
-                    _parse_int(row[i_score]) if i_score >= 0 else None,
-                )
+                student = _parse_int(row[i_student])
+                if student not in students:
+                    continue
+                assessment = row[i_assessment].strip()
+                if assessment not in all_assessment_ids:
+                    continue
+                day = _parse_int(row[i_submitted]) if i_submitted >= 0 else None
+                score = _parse_int(row[i_score]) if i_score >= 0 else None
+                all_student_submissions[student][assessment] = (day, score)
+                if assessment in assessments_by_id and day is not None and 0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY:
+                    student_submissions[student].add(assessment)
+                    if score is not None:
+                        scores[assessment].append(score)
+                        student_scores[student].append(score)
 
-    # --- assessments.csv: only assessments due on/before the cutoff;
-    # a missing/blank date (end-of-term exam) is skipped entirely.
-    submission_rows: list[dict[str, object]] = []
-    with _iter_csv(data_dir / "assessments.csv") as reader:
-        for row in reader:
-            if (
-                row.get("code_module") != code_module
-                or row.get("code_presentation") != code_presentation
-            ):
-                continue
-            assessment_day = _parse_int(row.get("date"))
-            if assessment_day is None or assessment_day > cutoff:
-                continue
-            submitted = submissions_by_assessment.get(
-                (row.get("id_assessment") or "").strip()
-            )
-            submitted_day, score = submitted if submitted is not None else (None, None)
-            submission_rows.append(
+    class_size = len(activity)
+    week_stats: list[dict[str, float]] | None = None
+    day_stats: dict[int, tuple[float, float, float]] | None = None
+    category_medians: dict[str, float] | None = None
+    assessment_medians: dict[str, float] | None = None
+    class_clicks_sorted: list[int] | None = None
+    class_averages_sorted: list[float] | None = None
+    summary_medians: dict[str, float | None] | None = None
+
+    if class_size >= 10:
+        week_stats = []
+        for _, from_day, to_day in _ACTIVITY_WEEK_BUCKETS:
+            totals = [
+                sum(value for day, value in daily.items() if from_day <= day <= to_day)
+                for daily in activity.values()
+            ]
+            active = [
+                sum(from_day <= day <= to_day for day in daily)
+                for daily in activity.values()
+            ]
+            week_stats.append(
                 {
-                    "assessment_type": (row.get("assessment_type") or "").strip(),
-                    "assessment_day": assessment_day,
-                    "submitted_day": submitted_day,
-                    "score": score,
-                    "weight": _parse_int(row.get("weight")),
-                    "status": "submitted" if submitted is not None else "not_submitted",
+                    "class_p25": _percentile(totals, 0.25),
+                    "class_median": median(totals),
+                    "class_p75": _percentile(totals, 0.75),
+                    "class_median_days_active": median(active),
                 }
             )
-    submission_rows.sort(key=lambda item: item["assessment_day"])
+        day_stats = {}
+        for day in range(_PRE_START_MIN_DAY, STUDENT_ACTIVITY_CUTOFF_DAY + 1):
+            values = [daily.get(day, 0) for daily in activity.values()]
+            day_stats[day] = (
+                _percentile(values, 0.25),
+                median(values),
+                _percentile(values, 0.75),
+            )
+        all_categories = set(site_types.values())
+        category_medians = {
+            category: median([values.get(category, 0) for values in categories.values()])
+            for category in all_categories
+        }
+        assessment_medians = {
+            key: median(vals)
+            for key, vals in scores.items()
+            if vals
+        }
+        class_clicks = [
+            sum(value for day, value in daily.items() if 0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY)
+            for daily in activity.values()
+        ]
+        class_days = [
+            sum(0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY for day in daily)
+            for daily in activity.values()
+        ]
+        class_recency = [
+            STUDENT_ACTIVITY_CUTOFF_DAY - max(day for day in daily if 0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY)
+            for daily in activity.values()
+            if any(0 <= day <= STUDENT_ACTIVITY_CUTOFF_DAY for day in daily)
+        ]
+        class_submitted = [len(values) for values in student_submissions.values()]
+        class_averages = [sum(values) / len(values) for values in student_scores.values() if values]
+        w12 = [sum(daily.get(day, 0) for day in range(14)) for daily in activity.values()]
+        w34 = [sum(daily.get(day, 0) for day in range(14, 28)) for daily in activity.values()]
 
+        class_clicks_sorted = sorted(class_clicks)
+        class_averages_sorted = sorted(class_averages)
+        summary_medians = {
+            "class_median_clicks_w12": median(w12),
+            "class_median_clicks_w34": median(w34),
+            "class_median_clicks": median(class_clicks),
+            "class_median_days_active": median(class_days),
+            "class_median_days_since_active": median(class_recency) if class_recency else None,
+            "class_median_submitted": median(class_submitted),
+            "class_median_avg_score": median(class_averages) if class_averages else None,
+        }
+
+    return {
+        "activity": activity,
+        "categories": categories,
+        "site_types": site_types,
+        "assessments_meta": assessments_meta,
+        "all_student_submissions": all_student_submissions,
+        "week_stats": week_stats,
+        "day_stats": day_stats,
+        "category_medians": category_medians,
+        "assessment_medians": assessment_medians,
+        "class_clicks_sorted": class_clicks_sorted,
+        "class_averages_sorted": class_averages_sorted,
+        "summary_medians": summary_medians,
+    }
+
+
+def _class_statistics(data_dir: Path, module: str, presentation: str) -> dict:
+    """Return cached presentation-level statistics, keyed by file stamps."""
+    resolved = data_dir.resolve()
+    folder = str(resolved)
+    stamp = tuple(_file_stamp(resolved / name) for name in _CLASS_STATS_FILES)
+    with _lock_for(("class_stats", folder, module, presentation, stamp)):
+        return _cached_class_statistics(folder, module, presentation, stamp)
+
+
+def _percentile(values: list[int], fraction: float) -> float:
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+def build_student_activity(
+    data_dir: Path,
+    code_module: str,
+    code_presentation: str,
+    id_student: int,
+) -> dict[str, object]:
+    """Build the /activity payload for one student from the raw CSVs."""
+    cutoff = STUDENT_ACTIVITY_CUTOFF_DAY
+    class_data = _class_statistics(data_dir, code_module, code_presentation)
+    class_activity = class_data["activity"]
+    class_size = len(class_activity)
+
+    if id_student in class_activity:
+        clicks_by_day: dict[int, int] = class_activity[id_student]
+        clicks_by_type: dict[str, int] = class_data["categories"][id_student]
+    else:
+        site_types = class_data["site_types"]
+        clicks_by_day = {}
+        clicks_by_type = {}
+        vle_path = data_dir / "studentVle.csv"
+        for row in _iter_vle_rows_for_student(
+            vle_path, code_module, code_presentation, id_student
+        ):
+            # Row: [code_module, code_presentation, id_student, id_site, date,
+            # sum_click] — module/presentation/id_student already matched by the
+            # line prefix.
+            if len(row) < 6:
+                continue
+            day = _parse_int(row[4])
+            clicks = _parse_int(row[5])
+            if day is None or clicks is None or clicks <= 0:
+                continue
+            if day < _PRE_START_MIN_DAY or day > cutoff:
+                continue
+            clicks_by_day[day] = clicks_by_day.get(day, 0) + clicks
+            category = site_types.get(row[3].strip())
+            if category:
+                clicks_by_type[category] = clicks_by_type.get(category, 0) + clicks
+
+    week_stats = class_data["week_stats"]
+    weeks: list[dict[str, object]] = []
+    for idx, (label, from_day, to_day) in enumerate(_ACTIVITY_WEEK_BUCKETS):
+        bucket = {
+            day: clicks
+            for day, clicks in clicks_by_day.items()
+            if from_day <= day <= to_day
+        }
+        w_stat = week_stats[idx] if week_stats is not None else None
+        weeks.append(
+            {
+                "label": label,
+                "from_day": from_day,
+                "to_day": to_day,
+                "clicks": sum(bucket.values()),
+                # days_active = DISTINCT days with sum_click > 0 in bucket.
+                "days_active": sum(1 for clicks in bucket.values() if clicks > 0),
+                "class_p25": w_stat["class_p25"] if w_stat is not None else None,
+                "class_median": w_stat["class_median"] if w_stat is not None else None,
+                "class_p75": w_stat["class_p75"] if w_stat is not None else None,
+                "class_median_days_active": w_stat["class_median_days_active"] if w_stat is not None else None,
+            }
+        )
+
+    submissions_by_assessment = class_data["all_student_submissions"].get(id_student, {})
+    assessment_medians = class_data["assessment_medians"]
+    submission_rows: list[dict[str, object]] = []
+    for meta in class_data["assessments_meta"]:
+        id_assessment = cast(str, meta["id_assessment"])
+        submitted = submissions_by_assessment.get(id_assessment)
+        submitted_day, score = submitted if submitted is not None else (None, None)
+        submission_rows.append(
+            {
+                "assessment_type": meta["assessment_type"],
+                "assessment_day": meta["assessment_day"],
+                "submitted_day": submitted_day,
+                "score": score,
+                "weight": meta["weight"],
+                "status": "submitted" if submitted is not None else "not_submitted",
+                "class_median_score": (
+                    assessment_medians.get(id_assessment)
+                    if assessment_medians is not None
+                    else None
+                ),
+            }
+        )
+
+    category_medians = class_data["category_medians"]
     breakdown = [
-        {"category": category, "clicks": clicks}
+        {
+            "category": category,
+            "clicks": clicks,
+            "class_median_clicks": (
+                category_medians.get(category)
+                if category_medians is not None
+                else None
+            ),
+        }
         for category, clicks in sorted(
             (item for item in clicks_by_type.items() if item[1] > 0),
             key=lambda item: item[1],
@@ -337,8 +604,58 @@ def build_student_activity(
         )[:_ACTIVITY_BREAKDOWN_TOP]
     ]
 
+    day_stats = class_data["day_stats"]
+    days = []
+    for day in range(_PRE_START_MIN_DAY, cutoff + 1):
+        d_stat = day_stats[day] if day_stats is not None else None
+        days.append(
+            {
+                "day": day,
+                "clicks": clicks_by_day.get(day, 0),
+                "class_p25": d_stat[0] if d_stat is not None else None,
+                "class_median": d_stat[1] if d_stat is not None else None,
+                "class_p75": d_stat[2] if d_stat is not None else None,
+            }
+        )
+
+    eligible = [row for row in submission_rows if 0 <= cast(int, row["assessment_day"]) <= cutoff]
+    submitted_rows = [row for row in eligible if row["submitted_day"] is not None and 0 <= cast(int, row["submitted_day"]) <= cutoff]
+    own_scores = [cast(int, row["score"]) for row in submitted_rows if row["score"] is not None]
+    own_clicks = sum(clicks_by_day.get(day, 0) for day in range(28))
+    own_average = sum(own_scores) / len(own_scores) if own_scores else None
+    class_clicks_sorted = class_data["class_clicks_sorted"]
+    class_averages_sorted = class_data["class_averages_sorted"]
+    summary_medians = class_data["summary_medians"]
     return {
         "cutoff_day": cutoff,
+        "class_size": class_size,
+        "days": days,
+        "summary": {
+            "clicks": own_clicks,
+            "clicks_percentile": (
+                100 * bisect_left(class_clicks_sorted, own_clicks) / class_size
+                if class_clicks_sorted is not None
+                else None
+            ),
+            "avg_score_percentile": (
+                100 * bisect_left(class_averages_sorted, own_average) / len(class_averages_sorted)
+                if class_averages_sorted is not None and own_average is not None and class_averages_sorted
+                else None
+            ),
+            "clicks_w12": sum(clicks_by_day.get(day, 0) for day in range(14)),
+            "clicks_w34": sum(clicks_by_day.get(day, 0) for day in range(14, 28)),
+            "class_median_clicks_w12": summary_medians["class_median_clicks_w12"] if summary_medians is not None else None,
+            "class_median_clicks_w34": summary_medians["class_median_clicks_w34"] if summary_medians is not None else None,
+            "class_median_clicks": summary_medians["class_median_clicks"] if summary_medians is not None else None,
+            "days_active": sum(clicks_by_day.get(day, 0) > 0 for day in range(28)),
+            "class_median_days_active": summary_medians["class_median_days_active"] if summary_medians is not None else None,
+            "class_median_days_since_active": summary_medians["class_median_days_since_active"] if summary_medians is not None else None,
+            "class_median_submitted": summary_medians["class_median_submitted"] if summary_medians is not None else None,
+            "avg_score": own_average,
+            "class_median_avg_score": summary_medians["class_median_avg_score"] if summary_medians is not None else None,
+            "submitted": len(submitted_rows),
+            "due": len(eligible),
+        },
         "daily": [
             {"day": day, "clicks": clicks_by_day.get(day, 0)}
             for day in range(_PRE_START_MIN_DAY, cutoff + 1)

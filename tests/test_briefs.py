@@ -8,8 +8,10 @@ clean up every brief/decision/llm_call/audit row they create.
 import json
 import unittest
 
+from dev_settings import demo_settings
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
 
 from learnguard_backend.api.app import create_app
 from learnguard_backend.db.models import MLPredictionRecord
@@ -25,8 +27,7 @@ from learnguard_backend.services.briefs import (
     build_context,
 )
 from learnguard_backend.services.llm import LLMResponse, LLMUsage
-
-from dev_settings import demo_settings
+from learnguard_backend.settings import BackendSettings
 
 TEST_DATABASE_URL = "postgresql://learnguard:learnguard@localhost:5432/learnguard"
 
@@ -291,6 +292,11 @@ DB_AVAILABLE = _database_available()
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
 class BriefEndpointTests(unittest.TestCase):
+    fake: FakeLLM
+    settings: BackendSettings
+    client: TestClient
+    factory: sessionmaker[Session]
+    pred_keys: tuple[str, str, str]
     @classmethod
     def setUpClass(cls) -> None:
         cls.fake = FakeLLM(VALID_CONTENT)

@@ -731,7 +731,8 @@ class TimeoutFaultTests(_FaultCase):
     def test_paths(self) -> None:
         brief, reply = self.run_paths()
         self.assertTrue(any("TimeoutError" in x for x in brief["limitations"]))
-        self.assertIn("TimeoutError", reply)
+        self.assertIn("không thể kết nối", reply)
+        self.assertNotIn("TimeoutError", reply)
 
 
 class InvalidFaultTests(_FaultCase):

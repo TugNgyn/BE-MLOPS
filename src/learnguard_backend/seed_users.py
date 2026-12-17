@@ -3,7 +3,7 @@
 import os
 import sys
 
-from passlib.hash import bcrypt
+from passlib.hash import bcrypt  # type: ignore[import-untyped]
 from sqlalchemy.exc import SQLAlchemyError
 
 from learnguard_backend.api.auth import normalize_email
@@ -13,8 +13,8 @@ from learnguard_backend.db.session import create_session_factory
 from learnguard_backend.settings import BackendSettings, _read_bool
 
 
-def _read_account(role: str) -> UserRecord:
-    prefix = f"SEED_{role.upper()}"
+def _read_account(role: str, suffix: str = "") -> UserRecord:
+    prefix = f"SEED_{role.upper()}{suffix}"
     email = normalize_email(os.getenv(f"{prefix}_EMAIL", ""))
     name = os.getenv(f"{prefix}_NAME", "").strip() or f"LearnGuard {role.title()}"
     password = os.getenv(f"{prefix}_PASSWORD", "")
@@ -32,8 +32,12 @@ def main() -> int:
         settings = BackendSettings.from_environment()
         force = _read_bool("SEED_FORCE")
         accounts = [_read_account("advisor"), _read_account("admin")]
-        if accounts[0].email == accounts[1].email:
-            raise ValueError("SEED_ADVISOR_EMAIL and SEED_ADMIN_EMAIL must be distinct.")
+        for role, suffix in (("advisor", "_B"), ("advisor", "_C"), ("manager", "")):
+            prefix = f"SEED_{role.upper()}{suffix}"
+            if any(os.getenv(f"{prefix}_{field}") for field in ("EMAIL", "NAME", "PASSWORD")):
+                accounts.append(_read_account(role, suffix))
+        if len({account.email for account in accounts}) != len(accounts):
+            raise ValueError("Seed account email addresses must be distinct.")
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 1

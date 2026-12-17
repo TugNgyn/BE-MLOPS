@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import json
 import logging
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any
 
 from learnguard_backend.services.briefs import build_context
@@ -294,7 +294,7 @@ def apply_semantic_layer(prediction_ctx: dict[str, Any]) -> dict[str, Any]:
         semantic_features: dict[str, Any] = {}
         for fname, fval in raw_features.items():
             sem = resolve_feature_semantics(fname)
-            semantic_features[sem.get("ten", fname)] = {
+            semantic_features[sem.get("ten", fname)] = {  # type: ignore[index]
                 "ten_bien_goc": fname,
                 "gia_tri": fval,
                 "don_vi": sem.get("don_vi", ""),
@@ -639,13 +639,12 @@ def build_chat_context(
         activity_tokens = _estimate_tokens(activity_json)
 
     remaining = max_input_tokens - _RESERVED_TOKENS - prediction_tokens - activity_tokens
-    if remaining < 0:
-        # Activity data too large → truncate submission details
-        if activity_summary is not None and "chi_tiết_bài_nộp" in activity_summary:
-            del activity_summary["chi_tiết_bài_nộp"]
-            activity_json = json.dumps(activity_summary, ensure_ascii=False, default=str)
-            activity_tokens = _estimate_tokens(activity_json)
-            remaining = max_input_tokens - _RESERVED_TOKENS - prediction_tokens - activity_tokens
+    # Activity data too large → truncate submission details
+    if remaining < 0 and activity_summary is not None and "chi_tiết_bài_nộp" in activity_summary:
+        del activity_summary["chi_tiết_bài_nộp"]
+        activity_json = json.dumps(activity_summary, ensure_ascii=False, default=str)
+        activity_tokens = _estimate_tokens(activity_json)
+        remaining = max_input_tokens - _RESERVED_TOKENS - prediction_tokens - activity_tokens
 
     guidelines_tokens = _estimate_tokens(raw_guidelines) if raw_guidelines else 0
     if guidelines_tokens > 0 and guidelines_tokens > remaining:

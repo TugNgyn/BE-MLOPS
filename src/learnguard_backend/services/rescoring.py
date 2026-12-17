@@ -3,20 +3,27 @@
 v1.1 serving exception to the read-only prediction contract: only a confirmed
 server-produced ML result may update the current row. No client scores/features.
 """
+import json
+import math
+import subprocess
+import uuid
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-import json
-import math
 from pathlib import Path
-import subprocess
-import uuid
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
-from learnguard_backend.db.entities import AuditLog, Brief, ChatSession, MLPrediction, PredictionRescore
+from learnguard_backend.db.entities import (
+    AuditLog,
+    Brief,
+    ChatSession,
+    MLPrediction,
+    PredictionRescore,
+)
 from learnguard_backend.db.repository import SQLMLPredictionRepository
+from learnguard_backend.services.auto_assignment import assign_unassigned
 
 
 def _json(value):
@@ -191,6 +198,8 @@ class RescoringService:
             session.add(AuditLog(user_id=actor.user_id, action='prediction_rescore_confirm', entity='prediction',
                 entity_id=key[2], payload={'request_id': request_id, 'run_id': after['run_id']}))
             session.flush()
+            if self.settings.auto_assignment_enabled:
+                assign_unassigned(session, self.settings.current_presentation)
             return self.out(job)
 
     def history(self, key):

@@ -7,14 +7,16 @@ tables expose append-only writers where the workflow requires them.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from datetime import datetime
+from typing import Protocol, cast
 
-from sqlalchemy import Select, case, func, select
+from sqlalchemy import Select, case, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, defer, sessionmaker
 
 from learnguard_backend.db.entities import (
     PREDICTION_STATUSES,
+    AdvisorAssignment,
     AuditLog,
     Brief,
     ChatMessage,
@@ -86,6 +88,9 @@ class MLPredictionRepository(Protocol):
         order_by: str = "risk_score",
         limit: int = 50,
         offset: int = 0,
+        assigned_to: int | None = None,
+        term: str | None = None,
+        include_payload: bool = True,
     ) -> PredictionPage: ...
 
     def stats(
@@ -95,6 +100,8 @@ class MLPredictionRepository(Protocol):
         code_module: str | None = None,
         code_presentation: str | None = None,
         threshold: float | None = None,
+        assigned_to: int | None = None,
+        term: str | None = None,
     ) -> PredictionStats: ...
 
 
@@ -105,6 +112,16 @@ _ORDER_COLUMNS = {
 }
 
 
+def assigned_condition(advisor_id: int, model=MLPrediction):
+    """Condition: the prediction's student is assigned to ``advisor_id``."""
+    return exists().where(
+        AdvisorAssignment.advisor_id == advisor_id,
+        AdvisorAssignment.code_module == model.code_module,
+        AdvisorAssignment.code_presentation == model.code_presentation,
+        AdvisorAssignment.student_key == model.student_key,
+    )
+
+
 class SQLMLPredictionRepository:
     """SQLAlchemy implementation of the read-only prediction repository."""
 
@@ -112,7 +129,7 @@ class SQLMLPredictionRepository:
         self._session_factory = session_factory
 
     @staticmethod
-    def _to_record(row: MLPrediction) -> MLPredictionRecord:
+    def _to_record(row: MLPrediction, *, include_payload: bool = True) -> MLPredictionRecord:
         return MLPredictionRecord(
             code_module=row.code_module,
             code_presentation=row.code_presentation,
@@ -127,8 +144,8 @@ class SQLMLPredictionRepository:
             model_version=row.model_version,
             snapshot_version=row.snapshot_version,
             cutoff_day=row.cutoff_day,
-            top_signals_json=row.top_signals_json,
-            features_json=row.features_json,
+            top_signals_json=row.top_signals_json if include_payload else None,
+            features_json=row.features_json if include_payload else None,
             run_id=row.run_id,
             scored_at=row.scored_at,
         )
@@ -164,7 +181,11 @@ class SQLMLPredictionRepository:
         order_by: str = "risk_score",
         limit: int = 50,
         offset: int = 0,
+        assigned_to: int | None = None,
+        term: str | None = None,
+        include_payload: bool = True,
     ) -> PredictionPage:
+        """``term`` is a mandatory presentation limit on top of the caller's filters."""
         if status is not None and status not in PREDICTION_STATUSES:
             raise ValueError(
                 f"status must be one of {PREDICTION_STATUSES}, got '{status}'"
@@ -175,18 +196,27 @@ class SQLMLPredictionRepository:
             raise ValueError("limit must be >= 1 and offset must be >= 0")
 
         column = _ORDER_COLUMNS[order_by]
-        statement = select(MLPrediction)
+        filters = []
         if status is not None:
-            statement = statement.where(MLPrediction.status == status)
+            filters.append(MLPrediction.status == status)
         if code_module is not None:
-            statement = statement.where(MLPrediction.code_module == code_module)
+            filters.append(MLPrediction.code_module == code_module)
         if code_presentation is not None:
-            statement = statement.where(
-                MLPrediction.code_presentation == code_presentation
-            )
+            filters.append(MLPrediction.code_presentation == code_presentation)
         if student_key is not None:
-            statement = statement.where(MLPrediction.student_key == student_key)
-        count_statement = select(func.count()).select_from(statement.subquery())
+            filters.append(MLPrediction.student_key == student_key)
+        if assigned_to is not None:
+            filters.append(assigned_condition(assigned_to))
+        if term is not None:
+            filters.append(MLPrediction.code_presentation == term)
+
+        statement = select(MLPrediction).where(*filters)
+        if not include_payload:
+            statement = statement.options(
+                defer(MLPrediction.top_signals_json),
+                defer(MLPrediction.features_json),
+            )
+        count_statement = select(func.count()).select_from(MLPrediction).where(*filters)
 
         # Tiered trust ranking cho risk_score: scored (điểm có bằng chứng
         # SHAP thật) trước, rồi manual_review (uncertainty cao), cuối cùng
@@ -212,7 +242,7 @@ class SQLMLPredictionRepository:
             total = session.execute(count_statement).scalar_one()
             rows: Sequence[MLPrediction] = session.execute(statement).scalars().all()
             return PredictionPage(
-                items=[self._to_record(row) for row in rows],
+                items=[self._to_record(row, include_payload=include_payload) for row in rows],
                 total=total,
                 limit=limit,
                 offset=offset,
@@ -225,6 +255,8 @@ class SQLMLPredictionRepository:
         code_module: str | None = None,
         code_presentation: str | None = None,
         threshold: float | None = None,
+        assigned_to: int | None = None,
+        term: str | None = None,
     ) -> PredictionStats:
         """Aggregate counts for the dashboard stat cards (no pagination).
 
@@ -250,6 +282,10 @@ class SQLMLPredictionRepository:
             scope_filters.append(
                 MLPrediction.code_presentation == code_presentation
             )
+        if assigned_to is not None:
+            scope_filters.append(assigned_condition(assigned_to))
+        if term is not None:
+            scope_filters.append(MLPrediction.code_presentation == term)
 
         # flagged_total: applies the status filter as well (after filters).
         flagged_statement = select(MLPrediction)
@@ -314,17 +350,16 @@ class SQLAuditLogRepository:
         self._session_factory = session_factory
 
     def append(self, event: AuditLogRecord) -> None:
-        with self._session_factory() as session:
-            with session.begin():
-                session.add(
-                    AuditLog(
-                        user_id=event.user_id,
-                        action=event.action,
-                        entity=event.entity,
-                        entity_id=event.entity_id,
-                        payload=event.payload,
-                    )
+        with self._session_factory() as session, session.begin():
+            session.add(
+                AuditLog(
+                    user_id=event.user_id,
+                    action=event.action,
+                    entity=event.entity,
+                    entity_id=event.entity_id,
+                    payload=event.payload,
                 )
+            )
 
     @staticmethod
     def _to_entry(
@@ -349,6 +384,11 @@ class SQLAuditLogRepository:
         limit: int = 50,
         action: str | None = None,
         entity: str | None = None,
+        user_id: int | None = None,
+        student_key: str | None = None,
+        from_time: datetime | None = None,
+        to_time: datetime | None = None,
+        offset: int = 0,
     ) -> AuditLogPage:
         """Newest-first page of audit logs; ``total`` counts every row
         matching the exact ``action``/``entity`` filters (no limit)."""
@@ -362,6 +402,15 @@ class SQLAuditLogRepository:
             statement = statement.where(AuditLog.action == action)
         if entity is not None:
             statement = statement.where(AuditLog.entity == entity)
+        if user_id is not None:
+            statement = statement.where(AuditLog.user_id == user_id)
+        if student_key is not None:
+            statement = statement.where(or_(AuditLog.entity_id == student_key,
+                AuditLog.payload["student_key"].as_string() == student_key))
+        if from_time is not None:
+            statement = statement.where(AuditLog.at >= from_time)
+        if to_time is not None:
+            statement = statement.where(AuditLog.at <= to_time)
         count_statement = select(func.count()).select_from(
             statement.subquery()
         )
@@ -370,6 +419,7 @@ class SQLAuditLogRepository:
         statement = (
             statement.order_by(AuditLog.at.desc(), AuditLog.log_id.desc())
             .limit(limit)
+            .offset(offset)
         )
 
         with self._session_factory() as session:
@@ -407,25 +457,24 @@ class SQLDecisionRepository:
         self._session_factory = session_factory
 
     def save(self, decision: DecisionRecord) -> DecisionRecord:
-        with self._session_factory() as session:
-            with session.begin():
-                row = Decision(
-                    brief_id=decision.brief_id,
-                    user_id=decision.user_id,
-                    action=decision.action,
-                    feedback=decision.feedback,
-                )
-                session.add(row)
-                session.flush()
-                session.refresh(row)
-                return DecisionRecord(
-                    decision_id=row.decision_id,
-                    brief_id=row.brief_id,
-                    user_id=row.user_id,
-                    action=row.action,
-                    feedback=row.feedback,
-                    decided_at=row.decided_at,
-                )
+        with self._session_factory() as session, session.begin():
+            row = Decision(
+                brief_id=decision.brief_id,
+                user_id=decision.user_id,
+                action=decision.action,
+                feedback=decision.feedback,
+            )
+            session.add(row)
+            session.flush()
+            session.refresh(row)
+            return DecisionRecord(
+                decision_id=row.decision_id,
+                brief_id=row.brief_id,
+                user_id=row.user_id,
+                action=row.action,
+                feedback=row.feedback,
+                decided_at=row.decided_at,
+            )
 
 
 class SQLBriefRepository:
@@ -456,7 +505,7 @@ class SQLBriefRepository:
 
     def get(self, brief_id: int) -> BriefRecord | None:
         with self._session_factory() as session:
-            row = session.get(Brief, brief_id)
+            row = cast(Brief, session.get(Brief, brief_id))
             return self._to_record(row) if row is not None else None
 
     def latest(self, code_module: str, code_presentation: str, student_key: str) -> BriefRecord | None:
@@ -498,22 +547,21 @@ class SQLBriefRepository:
             return (current or 0) + 1
 
     def insert(self, record: BriefRecord) -> BriefRecord:
-        with self._session_factory() as session:
-            with session.begin():
-                row = Brief(
-                    student_key=record.student_key,
-                    code_module=record.code_module,
-                    code_presentation=record.code_presentation,
-                    version=record.version,
-                    content=record.content,
-                    citations=record.citations,
-                    status=record.status,
-                    created_by=record.created_by,
-                )
-                session.add(row)
-                session.flush()
-                session.refresh(row)
-                return self._to_record(row)
+        with self._session_factory() as session, session.begin():
+            row = Brief(
+                student_key=record.student_key,
+                code_module=record.code_module,
+                code_presentation=record.code_presentation,
+                version=record.version,
+                content=record.content,
+                citations=record.citations,
+                status=record.status,
+                created_by=record.created_by,
+            )
+            session.add(row)
+            session.flush()
+            session.refresh(row)
+            return self._to_record(row)
 
     def bump_version(
         self,
@@ -526,35 +574,32 @@ class SQLBriefRepository:
     ) -> BriefRecord:
         """Regenerate on the same brief row: version+1, content replaced and
         the brief returns to ``awaiting_review``."""
-        with self._session_factory() as session:
-            with session.begin():
-                row = session.get(Brief, brief_id)
-                row.version = version
-                row.content = content
-                row.citations = citations
-                row.status = "awaiting_review"
-                row.created_by = created_by
-                row.created_at = func.now()
-                session.flush()
-                session.refresh(row)
-                return self._to_record(row)
+        with self._session_factory() as session, session.begin():
+            row = cast(Brief, session.get(Brief, brief_id))
+            row.version = version
+            row.content = content
+            row.citations = citations
+            row.status = "awaiting_review"
+            row.created_by = created_by
+            row.created_at = func.now()
+            session.flush()
+            session.refresh(row)
+            return self._to_record(row)
 
     def set_status(self, brief_id: int, status: str) -> None:
-        with self._session_factory() as session:
-            with session.begin():
-                row = session.get(Brief, brief_id)
-                row.status = status
+        with self._session_factory() as session, session.begin():
+            row = cast(Brief, session.get(Brief, brief_id))
+            row.status = status
 
     def update_content(self, brief_id: int, content: dict) -> BriefRecord:
         """Advisor edit: replace ``content`` in place (no version bump, no
         status change, citations untouched — M8 edit contract)."""
-        with self._session_factory() as session:
-            with session.begin():
-                row = session.get(Brief, brief_id)
-                row.content = content
-                session.flush()
-                session.refresh(row)
-                return self._to_record(row)
+        with self._session_factory() as session, session.begin():
+            row = cast(Brief, session.get(Brief, brief_id))
+            row.content = content
+            session.flush()
+            session.refresh(row)
+            return self._to_record(row)
 
 
 class SQLLLMCallRepository:
@@ -564,32 +609,31 @@ class SQLLLMCallRepository:
         self._session_factory = session_factory
 
     def save(self, record: LLMCallRecord) -> LLMCallRecord:
-        with self._session_factory() as session:
-            with session.begin():
-                row = LLMCall(
-                    brief_id=record.brief_id,
-                    model=record.model,
-                    prompt_tokens=record.prompt_tokens or 0,
-                    completion_tokens=record.completion_tokens or 0,
-                    cost_usd=record.cost_usd,
-                    latency_ms=record.latency_ms or 0,
-                    status=record.status,
-                )
-                session.add(row)
-                session.flush()
-                session.refresh(row)
-                return LLMCallRecord(
-                    call_id=row.call_id,
-                    brief_id=row.brief_id,
-                    model=row.model,
-                    latency_ms=row.latency_ms,
-                    status=row.status,
-                    cost_usd=(
-                        float(row.cost_usd) if row.cost_usd is not None else None
-                    ),
-                    prompt_tokens=row.prompt_tokens,
-                    completion_tokens=row.completion_tokens,
-                )
+        with self._session_factory() as session, session.begin():
+            row = LLMCall(
+                brief_id=record.brief_id,
+                model=record.model,
+                prompt_tokens=record.prompt_tokens or 0,
+                completion_tokens=record.completion_tokens or 0,
+                cost_usd=record.cost_usd,
+                latency_ms=record.latency_ms or 0,
+                status=record.status,
+            )
+            session.add(row)
+            session.flush()
+            session.refresh(row)
+            return LLMCallRecord(
+                call_id=row.call_id,
+                brief_id=row.brief_id,
+                model=row.model,
+                latency_ms=row.latency_ms,
+                status=row.status,
+                cost_usd=(
+                    float(row.cost_usd) if row.cost_usd is not None else None
+                ),
+                prompt_tokens=row.prompt_tokens,
+                completion_tokens=row.completion_tokens,
+            )
 
 
 class SQLUserRepository:
@@ -615,7 +659,7 @@ class SQLUserRepository:
             return self._to_record(rows[0]) if len(rows) == 1 else None
 
     @staticmethod
-    def _by_email(email: str) -> Select[tuple[User]]:
+    def _by_email(email: str) -> Select[User]:
         return select(User).where(func.lower(User.email) == email)
 
     def get(self, user_id: int) -> UserRecord | None:
@@ -623,7 +667,7 @@ class SQLUserRepository:
             row = session.get(User, user_id)
             return self._to_record(row) if row is not None else None
 
-    def seed(self, accounts: Sequence[UserRecord], *, force: bool) -> dict[str, str]:
+    def seed(self, accounts: Sequence[UserRecord], *, force: bool) -> dict[str, str]:  # type: ignore[return]
         # A concurrent seed may insert an email between our SELECT and INSERT.
         # Retry the whole transaction so the losing process can see the row.
         for attempt in range(2):
@@ -687,60 +731,58 @@ class SQLChatRepository:
         )
 
     def create_session(self, session_data: ChatSessionRecord) -> ChatSessionRecord:
-        with self._session_factory() as session:
-            with session.begin():
-                row = ChatSession(
-                    student_key=session_data.student_key,
-                    code_module=session_data.code_module,
-                    code_presentation=session_data.code_presentation,
-                    user_id=session_data.user_id,
-                    title=session_data.title or f"Tư vấn SV {session_data.student_key}",
-                    status=session_data.status or "active",
-                    brief_id=session_data.brief_id,
-                )
-                session.add(row)
-                session.flush()
-                session.refresh(row)
-                return self._to_session_record(row)
+        with self._session_factory() as session, session.begin():
+            row = ChatSession(
+                student_key=session_data.student_key,
+                code_module=session_data.code_module,
+                code_presentation=session_data.code_presentation,
+                user_id=session_data.user_id,
+                title=session_data.title or f"Tư vấn SV {session_data.student_key}",
+                status=session_data.status or "active",
+                brief_id=session_data.brief_id,
+            )
+            session.add(row)
+            session.flush()
+            session.refresh(row)
+            return self._to_session_record(row)
 
     def get_or_create_active_session(
         self, session_data: ChatSessionRecord
     ) -> tuple[ChatSessionRecord, bool]:
         """Resume or create an active session for this account and prediction."""
-        with self._session_factory() as session:
-            with session.begin():
-                # Serialize session creation per owner on PostgreSQL.
-                session.execute(
-                    select(User.user_id).where(User.user_id == session_data.user_id).with_for_update()
+        with self._session_factory() as session, session.begin():
+            # Serialize session creation per owner on PostgreSQL.
+            session.execute(
+                select(User.user_id).where(User.user_id == session_data.user_id).with_for_update()
+            )
+            existing = session.execute(
+                select(ChatSession)
+                .where(
+                    ChatSession.code_module == session_data.code_module,
+                    ChatSession.code_presentation == session_data.code_presentation,
+                    ChatSession.student_key == session_data.student_key,
+                    ChatSession.user_id == session_data.user_id,
+                    ChatSession.status == "active",
                 )
-                existing = session.execute(
-                    select(ChatSession)
-                    .where(
-                        ChatSession.code_module == session_data.code_module,
-                        ChatSession.code_presentation == session_data.code_presentation,
-                        ChatSession.student_key == session_data.student_key,
-                        ChatSession.user_id == session_data.user_id,
-                        ChatSession.status == "active",
-                    )
-                    .order_by(ChatSession.updated_at.desc())
-                    .limit(1)
-                ).scalar_one_or_none()
-                if existing is not None:
-                    return self._to_session_record(existing), False
+                .order_by(ChatSession.updated_at.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if existing is not None:
+                return self._to_session_record(existing), False
 
-                row = ChatSession(
-                    student_key=session_data.student_key,
-                    code_module=session_data.code_module,
-                    code_presentation=session_data.code_presentation,
-                    user_id=session_data.user_id,
-                    title=session_data.title or f"Tư vấn SV {session_data.student_key}",
-                    status=session_data.status or "active",
-                    brief_id=session_data.brief_id,
-                )
-                session.add(row)
-                session.flush()
-                session.refresh(row)
-                return self._to_session_record(row), True
+            row = ChatSession(
+                student_key=session_data.student_key,
+                code_module=session_data.code_module,
+                code_presentation=session_data.code_presentation,
+                user_id=session_data.user_id,
+                title=session_data.title or f"Tư vấn SV {session_data.student_key}",
+                status=session_data.status or "active",
+                brief_id=session_data.brief_id,
+            )
+            session.add(row)
+            session.flush()
+            session.refresh(row)
+            return self._to_session_record(row), True
 
     def get_session(self, session_id: int) -> ChatSessionRecord | None:
         with self._session_factory() as session:
@@ -787,40 +829,38 @@ class SQLChatRepository:
         status: str | None = None,
         brief_id: int | None = None,
     ) -> ChatSessionRecord | None:
-        with self._session_factory() as session:
-            with session.begin():
-                row = session.get(ChatSession, session_id)
-                if row is None:
-                    return None
-                if title is not None:
-                    row.title = title
-                if status is not None:
-                    row.status = status
-                if brief_id is not None:
-                    row.brief_id = brief_id
-                session.flush()
-                session.refresh(row)
-                return self._to_session_record(row)
+        with self._session_factory() as session, session.begin():
+            row = session.get(ChatSession, session_id)
+            if row is None:
+                return None
+            if title is not None:
+                row.title = title
+            if status is not None:
+                row.status = status
+            if brief_id is not None:
+                row.brief_id = brief_id
+            session.flush()
+            session.refresh(row)
+            return self._to_session_record(row)
 
     def add_message(self, message: ChatMessageRecord) -> ChatMessageRecord:
-        with self._session_factory() as session:
-            with session.begin():
-                row = ChatMessage(
-                    session_id=message.session_id,
-                    role=message.role,
-                    content=message.content,
-                    cited_evidence=message.cited_evidence,
-                    tokens_used=message.tokens_used,
-                )
-                session.add(row)
-                # Touch the session's updated_at
-                parent_session = session.get(ChatSession, message.session_id)
-                if parent_session is not None:
-                    from sqlalchemy import func
-                    parent_session.updated_at = func.now()
-                session.flush()
-                session.refresh(row)
-                return self._to_message_record(row)
+        with self._session_factory() as session, session.begin():
+            row = ChatMessage(
+                session_id=message.session_id,
+                role=message.role,
+                content=message.content,
+                cited_evidence=message.cited_evidence,
+                tokens_used=message.tokens_used,
+            )
+            session.add(row)
+            # Touch the session's updated_at
+            parent_session = session.get(ChatSession, message.session_id)
+            if parent_session is not None:
+                from sqlalchemy import func
+                parent_session.updated_at = func.now()
+            session.flush()
+            session.refresh(row)
+            return self._to_message_record(row)
 
     def recent_messages(self, session_id: int, limit: int = 20) -> list[ChatMessageRecord]:
         with self._session_factory() as session:

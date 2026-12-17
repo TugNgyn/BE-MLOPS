@@ -11,12 +11,11 @@ import time
 import unittest
 from pathlib import Path
 
+from dev_settings import dev_settings
 from fastapi.testclient import TestClient
 
 from learnguard_backend.api import eval_runner
 from learnguard_backend.api.app import _is_valid_run_id, create_app
-
-from dev_settings import dev_settings
 
 
 def _write_scorecard(run_dir: Path, filename: str, subject: str,

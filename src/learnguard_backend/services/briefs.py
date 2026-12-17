@@ -464,8 +464,8 @@ class AdvisorBriefService:
             support_template_ids=["support_advisor_followup"] if context else [],
             limitations=[
                 f"Không tạo được brief bằng LLM (lý do: {reason}).",
-                "Nội dung dưới đây không có suy luận từ mô hình; advisor cần "
-                "tự đánh giá dựa trên dữ liệu dự đoán.",
+                ("Nội dung dưới đây không có suy luận từ mô hình; advisor cần "
+                "tự đánh giá dựa trên dữ liệu dự đoán."),
             ],
         )
         return BriefGenerationResult(status=status, draft=draft, error_reason=reason)

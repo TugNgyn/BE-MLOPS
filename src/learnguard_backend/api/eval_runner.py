@@ -13,9 +13,10 @@ backend environment (LLM_API_KEY included) implicitly and only the last
 import os
 import subprocess
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 # evaluate all runs SHAP + the Gemini judge; 10 minutes is a safe ceiling.
 SUBPROCESS_TIMEOUT_SECONDS = 600
@@ -141,8 +142,9 @@ def _subprocess_runner(config: dict[str, Any], run_id: str) -> int:
     env = os.environ.copy()
     env['LEARNGUARD_PG_DSN'] = str(config.get('pg_dsn') or '')
     try:
-        proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
+        proc = subprocess.run(
             cmd,
+            check=False,
             cwd=ml_repo_dir,
             capture_output=True,
             text=True,
@@ -195,7 +197,7 @@ def _read_run_summary(config: dict[str, Any], run_id: str) -> dict[str, int] | N
     then the ml-data default ``artifacts/evaluations`` inside the repo.
     Helpers are imported lazily from app.py to avoid a circular import.
     """
-    from learnguard_backend.api.app import (  # noqa: PLC0415 — lazy, see above
+    from learnguard_backend.api.app import (
         _combined_summary,
         _load_manifest,
         _load_scorecard,

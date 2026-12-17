@@ -5,13 +5,11 @@ import sqlite3
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-
-from learnguard_backend.api.app import create_app
-from learnguard_backend.settings import BackendSettings
-
 from test_auth import ADMIN_EMAIL, ADVISOR_EMAIL, JWT_SECRET, AuthenticatedTestCase
 from test_briefs import FakeLLM
 
+from learnguard_backend.api.app import create_app
+from learnguard_backend.settings import BackendSettings
 
 PREDICTION = {
     "code_module": "AAA", "code_presentation": "2013J", "student_key": "abcdef0123456789",
@@ -29,6 +27,11 @@ class IdentityEndpointTests(AuthenticatedTestCase):
                     status TEXT, review_reason TEXT, model_version TEXT, snapshot_version TEXT,
                     cutoff_day INTEGER, top_signals_json TEXT, features_json TEXT, run_id TEXT,
                     scored_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (code_module, code_presentation, student_key)
+                );
+                CREATE TABLE advisor_assignments (
+                    code_module TEXT, code_presentation TEXT, student_key TEXT,
+                    advisor_id INTEGER, assigned_by INTEGER, assigned_at TIMESTAMP,
                     PRIMARY KEY (code_module, code_presentation, student_key)
                 );
                 CREATE TABLE briefs (
@@ -68,10 +71,15 @@ class IdentityEndpointTests(AuthenticatedTestCase):
                 ) VALUES (?, ?, ?, 'holdout', 0.9, 1, 0.5, 0.1, 'scored', 'model',
                           'snapshot', 27, '[]', '{}', 'run')
             """, tuple(PREDICTION.values()))
+            db.execute(
+                "INSERT INTO advisor_assignments VALUES (?, ?, ?, 1, 2, CURRENT_TIMESTAMP)",
+                tuple(PREDICTION.values()),
+            )
         self.client = TestClient(create_app(BackendSettings(
             database_url=self.database_url,
             jwt_secret=JWT_SECRET,
             evaluations_dir=str(Path(self.db_path).parent),
+            current_presentation=PREDICTION["code_presentation"],
         ), llm_service=FakeLLM()))
         self.advisor = self.bearer()
         self.admin = self.bearer(ADMIN_EMAIL)

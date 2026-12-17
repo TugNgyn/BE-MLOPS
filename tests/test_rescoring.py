@@ -1,19 +1,25 @@
 """ML refresh consistency against SQLite; never calls a provider or real DB."""
 import copy
-from datetime import datetime, timedelta, timezone
 import json
-from types import SimpleNamespace
 import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from dev_settings import dev_settings
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import select, func
-
+from sqlalchemy import func, select
 from test_ai_failure_controls import _sqlite_factory
-from dev_settings import dev_settings
+
 from learnguard_backend.api.app import create_app
-from learnguard_backend.db.entities import AuditLog, Brief, MLPrediction, PredictionRescore, User
+from learnguard_backend.db.entities import (
+    AuditLog,
+    Brief,
+    MLPrediction,
+    PredictionRescore,
+    User,
+)
 from learnguard_backend.services.rescoring import RescoringService
 
 KEY = ('BBB', '2014B', '364e091fc99f48e3')
@@ -100,8 +106,8 @@ class RescoringTests(unittest.TestCase):
 
     def test_failed_confirmation_rolls_back_prediction_history_and_audit(self):
         job = self.service.preview(KEY, self.actor)
-        with patch.object(self.service, 'out', side_effect=RuntimeError('response failed')):
-            with self.assertRaises(RuntimeError): self.service.confirm(KEY, job['request_id'], self.actor)
+        with patch.object(self.service, 'out', side_effect=RuntimeError('response failed')), self.assertRaises(RuntimeError):
+            self.service.confirm(KEY, job['request_id'], self.actor)
         with self.factory() as session:
             self.assertEqual(session.get(MLPrediction, KEY).risk_score, .7)
             self.assertEqual(session.get(PredictionRescore, job['request_id']).state, 'preview')

@@ -1,18 +1,18 @@
 """Backend runtime settings loaded from environment variables."""
 
-from dataclasses import dataclass
 import math
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
-
 
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 
 @dataclass(frozen=True)
 class BackendSettings:
+    current_presentation: str = "2014B"
     database_url: str = ""
     jwt_secret: str = ""
     auth_required: bool = True
@@ -70,6 +70,34 @@ class BackendSettings:
     # Raw OULAD CSV dataset (studentInfo.csv, studentVle.csv, ...) read by
     # GET /predictions/.../activity. Empty -> 503 oulad_data_not_configured.
     oulad_data_dir: str = ""
+    # JSON files published by the ML/platform pipelines, read by
+    # GET /monitoring/status and GET /model-card. Empty -> "not available".
+    monitoring_drift_report: str = ""
+    monitoring_behavioral_report: str = ""
+    monitoring_active_release: str = ""
+    monitoring_evaluation_report: str = ""
+    monitoring_feedback_report: str = ""
+    # GET /monitoring/alerts thresholds (docs/API_GAP02.md). PSI: warn above the first,
+    # critical above the second. FNR gap: critical above the limit. LLM rates: warn above
+    # the level (only with >= 10 calls/briefs). Stale: report file older than N hours.
+    monitoring_psi_warn: float = 0.10
+    monitoring_psi_critical: float = 0.20
+    monitoring_fnr_gap_limit: float = 0.10
+    monitoring_llm_api_error_warn: float = 0.05
+    monitoring_llm_validation_failed_warn: float = 0.05
+    monitoring_llm_fallback_warn: float = 0.20
+    monitoring_volume_ratio_low: float = 0.5
+    monitoring_volume_ratio_high: float = 2.0
+    monitoring_stale_hours: float = 36.0
+    # Background evaluation period in seconds; 0 turns the background task off.
+    monitoring_alert_interval_seconds: int = 900
+    # Weekly priority list: how long a contact, or an unanswered attempt, keeps
+    # a student off the list.
+    priority_contacted_suppress_days: int = 7
+    priority_no_response_suppress_days: int = 2
+    auto_assignment_enabled: bool = True
+    # Work board: the admin may advance the board day (local demo with old data only).
+    demo_clock: bool = False
 
     @property
     def active_llm_fault_mode(self) -> str:
@@ -82,6 +110,12 @@ class BackendSettings:
     def from_environment(cls) -> "BackendSettings":
         """Load backend configuration from the project .env and environment."""
         load_dotenv(dotenv_path=ENV_FILE, override=False)
+
+        reasoning_effort = os.getenv("LLM_REASONING_EFFORT") or None
+        if reasoning_effort is not None and reasoning_effort not in {
+            "none", "minimal", "low", "medium", "high", "xhigh", "max"
+        }:
+            raise ValueError("LLM_REASONING_EFFORT must be none, minimal, low, medium, high, xhigh, or max.")
 
         try:
             timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
@@ -128,13 +162,22 @@ class BackendSettings:
             )
 
         try:
+            contacted_days = int(os.getenv("PRIORITY_CONTACTED_SUPPRESS_DAYS", "") or "7")
+            no_response_days = int(os.getenv("PRIORITY_NO_RESPONSE_SUPPRESS_DAYS", "") or "2")
+        except ValueError as exc:
+            raise ValueError("PRIORITY_*_SUPPRESS_DAYS must be integers.") from exc
+        if not (0 <= contacted_days <= 365 and 0 <= no_response_days <= 365):
+            raise ValueError("PRIORITY_*_SUPPRESS_DAYS must be between 0 and 365.")
+
+        try:
             judge_sample = int(os.getenv("EVAL_JUDGE_SAMPLE", "4"))
         except ValueError as exc:
             raise ValueError("EVAL_JUDGE_SAMPLE must be an integer.") from exc
 
         return cls(
+            current_presentation=os.getenv("CURRENT_PRESENTATION", "2014B"),
             database_url=(
-                os.getenv("DATABASE_URL") or os.getenv("LEARNGUARD_PG_DSN", "")
+                os.getenv("DATABASE_URL") or os.getenv("LEARNGUARD_PG_DSN", "")  # type: ignore[arg-type]
             ),
             jwt_secret=os.getenv("JWT_SECRET", ""),
             auth_required=_read_bool("AUTH_REQUIRED", default=True),
@@ -152,6 +195,7 @@ class BackendSettings:
             llm_api_key=os.getenv("LLM_API_KEY") or None,
             llm_model=os.getenv("LLM_MODEL", ""),
             llm_api_base=os.getenv("LLM_API_BASE") or None,
+            llm_reasoning_effort=reasoning_effort,
             llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL") or None,
             llm_fallback_api_key=os.getenv("LLM_FALLBACK_API_KEY") or None,
             llm_fallback_api_base=os.getenv("LLM_FALLBACK_API_BASE") or None,
@@ -160,7 +204,6 @@ class BackendSettings:
             llm_max_retries=max_retries,
             llm_max_input_tokens=max_input_tokens,
             llm_max_output_tokens=max_output_tokens,
-            llm_reasoning_effort=os.getenv("LLM_REASONING_EFFORT") or None,
             llm_reasoning_token_reserve=reasoning_token_reserve,
             chat_history_window_pairs=chat_history_window_pairs,
             llm_fault_injection_enabled=_read_bool("LLM_FAULT_INJECTION_ENABLED"),
@@ -187,6 +230,26 @@ class BackendSettings:
             ml_eval_pg_dsn=os.getenv("ML_EVAL_PG_DSN", ""),
             eval_judge_sample=judge_sample,
             oulad_data_dir=os.getenv("OULAD_DATA_DIR", ""),
+            monitoring_drift_report=os.getenv("MONITORING_DRIFT_REPORT", ""),
+            monitoring_behavioral_report=os.getenv("MONITORING_BEHAVIORAL_REPORT", ""),
+            monitoring_active_release=os.getenv("MONITORING_ACTIVE_RELEASE", ""),
+            monitoring_evaluation_report=os.getenv("MONITORING_EVALUATION_REPORT", ""),
+            monitoring_feedback_report=os.getenv("MONITORING_FEEDBACK_REPORT", ""),
+            monitoring_psi_warn=float(os.getenv("MONITORING_PSI_WARN", "0.10")),
+            monitoring_psi_critical=float(os.getenv("MONITORING_PSI_CRITICAL", "0.20")),
+            monitoring_fnr_gap_limit=float(os.getenv("MONITORING_FNR_GAP_LIMIT", "0.10")),
+            monitoring_llm_api_error_warn=float(os.getenv("MONITORING_LLM_API_ERROR_WARN", "0.05")),
+            monitoring_llm_validation_failed_warn=float(
+                os.getenv("MONITORING_LLM_VALIDATION_FAILED_WARN", "0.05")),
+            monitoring_llm_fallback_warn=float(os.getenv("MONITORING_LLM_FALLBACK_WARN", "0.20")),
+            monitoring_volume_ratio_low=float(os.getenv("MONITORING_VOLUME_RATIO_LOW", "0.5")),
+            monitoring_volume_ratio_high=float(os.getenv("MONITORING_VOLUME_RATIO_HIGH", "2.0")),
+            monitoring_stale_hours=float(os.getenv("MONITORING_STALE_HOURS", "36")),
+            monitoring_alert_interval_seconds=int(os.getenv("MONITORING_ALERT_INTERVAL_SECONDS", "900")),
+            priority_contacted_suppress_days=contacted_days,
+            priority_no_response_suppress_days=no_response_days,
+            auto_assignment_enabled=_read_bool("AUTO_ASSIGNMENT_ENABLED", default=True),
+            demo_clock=os.getenv("DEMO_CLOCK", "").strip().lower() in {"1", "true"},
         )
 
 

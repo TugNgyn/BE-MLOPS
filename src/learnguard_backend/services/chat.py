@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
-from hashlib import sha256
-from pathlib import Path
 import re
 from collections.abc import Callable
+from hashlib import sha256
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -47,7 +47,7 @@ from learnguard_backend.services.chat_context import (
     prune_context_for_intent,
     resolve_feature_semantics,
 )
-from learnguard_backend.services.llm import LLMService, LiteLLMClient
+from learnguard_backend.services.llm import LiteLLMClient, LLMService
 
 logger = logging.getLogger("learnguard_backend.chat")
 
@@ -435,21 +435,39 @@ def fit_messages_to_budget(messages: list[dict], llm: Any, compact_system: Any =
     selected = [dict(message) for message in messages]
     limit = client.max_input_tokens
     target = max(1, limit - min(150, limit // 10))
-    count = client.count_input_tokens(selected)
+
+    def count_tokens(candidate: list[dict]) -> int:
+        # The fallback model may receive the same messages with another tokenizer.
+        return max(
+            item.count_input_tokens(candidate)
+            for item in (client, client.fallback_client) if item is not None
+        )
+
+    count = count_tokens(selected)
     if count <= target:
         return selected
     if compact_system is not None:
         compacted = compact_system()
         candidate = [dict(message) for message in selected]
         candidate[0]['content'] = compacted
-        compact_count = client.count_input_tokens(candidate)
+        compact_count = count_tokens(candidate)
         if compact_count < count:
             selected, count = candidate, compact_count
     while count > target and len(selected) > 2:
         selected.pop(1)
         while len(selected) > 2 and selected[1]['role'] == 'assistant':
             selected.pop(1)
-        count = client.count_input_tokens(selected)
+        count = count_tokens(selected)
+    # Remove optional handbook and activity sections before prediction evidence.
+    for heading in ("\n\n━━━ HƯỚNG DẪN CỐ VẤN ━━━", "\n\n━━━ HÀNH VI HỌC TẬP"):
+        if count <= target:
+            break
+        content = selected[0]['content']
+        start = content.find(heading)
+        if start >= 0:
+            end = content.find("\n\n━━━", start + len(heading))
+            selected[0]['content'] = content[:start] + (content[end:] if end >= 0 else "")
+            count = count_tokens(selected)
     if count > limit:
         raise ChatInputTooLong('Required chat input exceeds configured token budget.')
     logger.info('Chat input budget: %d/%d tokens; %d messages', count, limit, len(selected))
@@ -675,11 +693,7 @@ class AdvisorChatService:
                 session_id,
                 type(exc).__name__,
             )
-            reply_text = (
-                f"Trợ lý tạm thời không thể kết nối tới mô hình AI ({type(exc).__name__}). "
-                "Tuy nhiên, bạn có thể xem trực tiếp các chỉ số đặc trưng (SHAP signals) "
-                "và biểu đồ hoạt động tuần 1-4 trên thẻ hồ sơ sinh viên."
-            )
+            reply_text = "Trợ lý tạm thời không thể kết nối tới mô hình AI. Vui lòng thử lại sau."
             record("api_error", getattr(active_llm, "model_name", "unconfigured"))
             return provisional + reply_text, [], 0, "fallback"
 
@@ -803,7 +817,7 @@ class AdvisorChatService:
                         )
 
         record(call_status, model_name, response)
-        return provisional + reply_text, cited_evidence, total_tokens, model_name
+        return provisional + reply_text, cited_evidence, total_tokens, model_name  # type: ignore[return-value]
 
     def finalize_to_brief(
         self,

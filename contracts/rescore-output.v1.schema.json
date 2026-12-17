@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:learnguard:rescore-output:v1",
+  "title": "learnguard.ml.rescore stdout, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "code_module", "code_presentation", "student_key", "split", "risk_score",
+    "predicted_label", "threshold", "uncertainty", "status", "review_reason",
+    "model_version", "snapshot_version", "cutoff_day", "top_signals_json",
+    "features_json"
+  ],
+  "properties": {
+    "code_module": {"type": "string", "minLength": 1},
+    "code_presentation": {"type": "string", "minLength": 1},
+    "student_key": {"type": "string", "minLength": 1},
+    "split": {"enum": ["train", "validation", "holdout"]},
+    "risk_score": {"type": "number", "minimum": 0, "maximum": 1},
+    "predicted_label": {"enum": [0, 1, null]},
+    "threshold": {"type": "number", "minimum": 0, "maximum": 1},
+    "uncertainty": {"type": "number", "minimum": 0, "maximum": 1},
+    "status": {"enum": ["scored", "manual_review", "insufficient_data"]},
+    "review_reason": {"enum": [null, "high_uncertainty", "insufficient_data"]},
+    "model_version": {"type": "string", "minLength": 1, "maxLength": 128},
+    "snapshot_version": {"type": "string", "minLength": 1, "maxLength": 128},
+    "cutoff_day": {"const": 27},
+    "top_signals_json": {
+      "type": "string",
+      "contentMediaType": "application/json",
+      "description": "JSON text matching #/$defs/top_signals"
+    },
+    "features_json": {
+      "type": "string",
+      "contentMediaType": "application/json",
+      "description": "JSON text matching #/$defs/features"
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "scored"}}},
+      "then": {"properties": {"review_reason": {"const": null}, "predicted_label": {"enum": [0, 1]}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "manual_review"}}},
+      "then": {"properties": {"review_reason": {"const": "high_uncertainty"}, "predicted_label": {"enum": [0, 1]}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "insufficient_data"}}},
+      "then": {"properties": {"review_reason": {"const": "insufficient_data"}, "predicted_label": {"const": null}}}
+    }
+  ],
+  "$defs": {
+    "top_signals": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "required": ["feature_name", "contribution", "direction"],
+        "properties": {
+          "feature_name": {"type": "string"},
+          "contribution": {"type": "number"},
+          "direction": {"enum": ["increases_risk", "decreases_risk", "neutral"]}
+        }
+      }
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "n_clicks_before_cutoff": {"type": ["number", "null"]},
+        "click_trend_w3_w4": {"type": ["number", "null"]},
+        "n_submitted_before_cutoff": {"type": ["number", "null"]},
+        "avg_score_submitted": {"type": ["number", "null"]},
+        "num_of_prev_attempts": {"type": ["number", "null"]},
+        "studied_credits": {"type": ["number", "null"]},
+        "n_clicks_last_14d": {"type": ["number", "null"]}
+      }
+    }
+  }
+}

@@ -7,6 +7,7 @@ otherwise so the suite stays green without a database.
 import unittest
 
 from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
 
 from learnguard_backend.db.repository import SQLMLPredictionRepository
 from learnguard_backend.db.session import create_session_factory
@@ -29,6 +30,8 @@ DB_AVAILABLE = _database_available()
 
 @unittest.skipUnless(DB_AVAILABLE, "demo PostgreSQL not reachable")
 class MLPredictionRepositoryTests(unittest.TestCase):
+    factory: sessionmaker[Session]
+    repo: SQLMLPredictionRepository
     @classmethod
     def setUpClass(cls) -> None:
         cls.factory = create_session_factory(TEST_DATABASE_URL)

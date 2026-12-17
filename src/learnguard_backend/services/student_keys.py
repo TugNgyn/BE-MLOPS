@@ -39,6 +39,12 @@ def pseudonymous_key(
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:KEY_LENGTH]
 
 
+def person_key(id_student: int) -> str:
+    """Compute a stable pseudonym shared across a person's enrolments."""
+    material = f"learnguard:person.v1:{id_student}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:KEY_LENGTH]
+
+
 def keys_for_students(
     students: list[tuple[str, str, int]],
 ) -> dict[tuple[str, str, int], str]:

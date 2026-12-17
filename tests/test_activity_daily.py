@@ -11,6 +11,7 @@ class DailyActivityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             files = {
+                "studentInfo.csv": [["code_module", "code_presentation", "id_student"], ["AAA", "2014J", 7], ["AAA", "2014J", 8]],
                 "vle.csv": [["code_module", "code_presentation", "id_site", "activity_type"], ["AAA", "2014J", 1, "forum"]],
                 "studentVle.csv": [["code_module", "code_presentation", "id_student", "id_site", "date", "sum_click"],
                     ["AAA", "2014J", 7, 1, -14, 3], ["AAA", "2014J", 7, 1, 0, 5],

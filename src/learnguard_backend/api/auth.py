@@ -10,11 +10,12 @@ from uuid import uuid4
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from jose import ExpiredSignatureError, JWTError, jwt
-from passlib.hash import bcrypt
+from jose import ExpiredSignatureError, JWTError, jwt  # type: ignore[import-untyped]
+from passlib.hash import bcrypt  # type: ignore[import-untyped]
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from learnguard_backend.api.errors import DATABASE_ERRORS, database_unavailable
 from learnguard_backend.api.schemas import Role, TokenResponse
 from learnguard_backend.db.entities import USER_ROLES
 from learnguard_backend.db.models import AuditLogRecord, UserRecord
@@ -30,8 +31,11 @@ PUBLIC_ROUTES = {
     # Scraper endpoint; the route itself 404s anything sent through a proxy.
     ("GET", "/metrics"),
 }
-# Advisors may only use these route groups; admins may use every group.
-ADVISOR_ROUTE_GROUPS = {"auth", "predictions", "briefs"}
+# FastAPI installs these as Starlette routes, outside application dependencies.
+ADMIN_DOC_ROUTES = {
+    ("HEAD", "/openapi.json"), ("HEAD", "/docs"), ("HEAD", "/redoc"),
+    ("GET", "/docs/oauth2-redirect"), ("HEAD", "/docs/oauth2-redirect"),
+}
 MAX_EMAIL_LOCKOUT_SECONDS = 86400
 
 
@@ -323,7 +327,8 @@ class AuthenticationMiddleware:
         root_path = scope.get("root_path", "")
         if root_path and (path == root_path or path.startswith(root_path + "/")):
             path = path[len(root_path):]
-        if (scope["method"], path) in PUBLIC_ROUTES:
+        route = (scope["method"], path)
+        if route in PUBLIC_ROUTES:
             await self.app(scope, receive, send)
             return
 
@@ -334,8 +339,7 @@ class AuthenticationMiddleware:
                 principal = await run_in_threadpool(self.auth.current_user, authorization)
             else:
                 principal = await run_in_threadpool(self.auth.dev_user)
-            route_group = path.lstrip("/").split("/", 1)[0]
-            if principal.role != "admin" and route_group not in ADVISOR_ROUTE_GROUPS:
+            if route in ADMIN_DOC_ROUTES and principal.role != "admin":
                 raise auth_error(403, "FORBIDDEN", "Administrator access is required.")
             request.state.principal = principal
         except HTTPException as exc:
@@ -343,6 +347,10 @@ class AuthenticationMiddleware:
                 {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
             )
             await response(scope, receive, send)
+            return
+        except DATABASE_ERRORS as exc:
+            # The principal lookup runs outside FastAPI's exception handlers.
+            await database_unavailable(exc)(scope, receive, send)
             return
         await self.app(scope, receive, send)
 

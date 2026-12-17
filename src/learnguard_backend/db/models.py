@@ -15,7 +15,7 @@ class UserRecord:
     user_id: int | None
     email: str
     full_name: str
-    role: str  # advisor | admin
+    role: str  # advisor | admin | manager
     password_hash: str
     active: bool = True
 

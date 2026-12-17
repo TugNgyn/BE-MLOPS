@@ -8,7 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from learnguard_backend.api.app import create_app
-from learnguard_backend.db.entities import AuditLog, Brief, Decision, LLMCall, MLPrediction, PredictionRescore, SupportCase, SupportEntry, User
+from learnguard_backend.db.entities import AdvisorAssignment, AuditLog, Brief, Decision, LLMCall, MLPrediction, PredictionRescore, SupportCase, SupportEntry, User
 from learnguard_backend.settings import BackendSettings
 from dev_settings import dev_settings
 from test_ai_failure_controls import _sqlite_factory
@@ -19,14 +19,14 @@ class SupportTrackingTests(unittest.TestCase):
         self.factory = _sqlite_factory()
         self.addCleanup(self.factory.kw['bind'].dispose)
         self.key = 'aaaaaaaaaaaaaaaa'
-        self.url = f'/predictions/AAA/2014J/{self.key}'
-        self.other_url = f'/predictions/BBB/2014J/{self.key}'
+        self.url = f'/predictions/AAA/2014B/{self.key}'
+        self.other_url = f'/predictions/BBB/2014B/{self.key}'
         self.at = datetime.now(timezone.utc) - timedelta(days=3)
         with self.factory.begin() as s:
             s.add(User(user_id=1, email='dev@example.test', full_name='Cố vấn A', role='admin', password_hash='!', active=True))
             s.add(User(user_id=2, email='advisor@example.test', full_name='Cố vấn B', role='advisor', password_hash='!', active=True))
             for module in ['AAA', 'BBB']:
-                s.add(MLPrediction(code_module=module, code_presentation='2014J', student_key=self.key,
+                s.add(MLPrediction(code_module=module, code_presentation='2014B', student_key=self.key,
                     split='test', risk_score=.8, predicted_label=1, threshold=.5, uncertainty=.1, status='scored',
                     model_version='model', snapshot_version='snapshot', cutoff_day=27, run_id='run-' + module,
                     features_json='{}', scored_at=self.at))
@@ -57,7 +57,7 @@ class SupportTrackingTests(unittest.TestCase):
             log = s.query(AuditLog).filter_by(action='support_record').one()
             self.assertNotIn(body['note'], json.dumps(log.payload))
             self.assertEqual(s.query(LLMCall).count(), 0)
-            self.assertEqual(s.get(MLPrediction, ('AAA', '2014J', self.key)).run_id, 'run-AAA')
+            self.assertEqual(s.get(MLPrediction, ('AAA', '2014B', self.key)).run_id, 'run-AAA')
         changed = {**body, 'note': 'Changed payload'}
         self.assertEqual(self.client.post(self.url + '/support', json=changed).status_code, 409)
 
@@ -85,12 +85,12 @@ class SupportTrackingTests(unittest.TestCase):
         self.client.post(self.url + '/support', json=body)
         self.assertEqual(self.client.post(self.other_url + '/support', json=body).status_code, 409)
         self.assertEqual(self.client.get(self.other_url + '/support').json()['version'], 0)
-        self.assertEqual(self.client.get('/predictions/AAA/2014J/missing/support').status_code, 404)
+        self.assertEqual(self.client.get('/predictions/AAA/2014B/missing/support').status_code, 404)
 
     def test_history_sources_scope_pagination_and_snapshot(self):
         with self.factory.begin() as s:
             for brief_id, module in [(1, 'AAA'), (2, 'BBB')]:
-                s.add(Brief(brief_id=brief_id, code_module=module, code_presentation='2014J', student_key=self.key,
+                s.add(Brief(brief_id=brief_id, code_module=module, code_presentation='2014B', student_key=self.key,
                     version=2, content={'summary': 'Only current text'}, citations=[], status='accepted', created_by=1, created_at=self.at))
             s.flush()
             for log_id, action in [(1, 'brief_generate'), (2, 'brief_edit')]:
@@ -98,7 +98,7 @@ class SupportTrackingTests(unittest.TestCase):
                     payload={'version': 1}, at=self.at + timedelta(hours=log_id)))
             s.add(Decision(decision_id=1, brief_id=1, user_id=2, action='accept', feedback='Đã xác minh số liệu.', decided_at=self.at + timedelta(hours=4)))
             s.add(Decision(decision_id=2, brief_id=2, user_id=1, action='reject', feedback='PRIVATE_OTHER_MODULE', decided_at=self.at + timedelta(hours=5)))
-            s.add(PredictionRescore(request_id=str(uuid4()), code_module='AAA', code_presentation='2014J', student_key=self.key,
+            s.add(PredictionRescore(request_id=str(uuid4()), code_module='AAA', code_presentation='2014B', student_key=self.key,
                 actor_id=1, state='confirmed', before_json='{}', after_json=json.dumps({'run_id': 'run-AAA'}), artifact_stamp='s',
                 created_at=self.at, confirmed_at=self.at + timedelta(hours=3)))
         self.client.post(self.url + '/support', json=self.body())
@@ -124,6 +124,11 @@ class SupportTrackingTests(unittest.TestCase):
     def test_advisor_access_and_authentication(self):
         settings = BackendSettings(database_url='sqlite://', auth_required=False, dev_user_id=2, dev_user_email='advisor@example.test', dev_user_role='advisor')
         advisor = TestClient(create_app(settings))
+        self.assertEqual(advisor.get(self.url + '/support').status_code, 403)
+        with self.factory.begin() as s:
+            s.add(AdvisorAssignment(code_module='AAA', code_presentation='2014B', student_key=self.key,
+                advisor_id=2, assigned_by=1, assigned_at=self.at))
+        self.assertEqual(advisor.get(self.other_url + '/history').status_code, 403)
         self.assertEqual(advisor.post(self.url + '/support', json=self.body()).status_code, 200)
         self.assertEqual(advisor.get(self.url + '/history').status_code, 200)
         self.assertEqual(self.client.get(self.url + '/support').json()['updated_by'], 'Cố vấn B')

@@ -5,21 +5,26 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from dev_settings import dev_settings
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from learnguard_backend.api.app import create_app
-from learnguard_backend.db.entities import Base, Brief, ChatMessage, ChatSession, MLPrediction, User
+from learnguard_backend.db.entities import (
+    Base,
+    Brief,
+    ChatMessage,
+    ChatSession,
+    User,
+)
 from learnguard_backend.db.models import (
     BriefRecord,
     ChatMessageRecord,
     ChatSessionRecord,
-    MLPredictionRecord,
 )
 from learnguard_backend.db.repository import (
     SQLBriefRepository,
     SQLChatRepository,
-    SQLMLPredictionRepository,
 )
 from learnguard_backend.services.chat import (
     DEFAULT_QUICK_PROMPTS,
@@ -28,13 +33,10 @@ from learnguard_backend.services.chat import (
     prune_history_to_fit_token_budget,
 )
 from learnguard_backend.services.chat_context import (
-    _format_activity_summary,
     _truncate_to_tokens,
     build_chat_context,
     format_system_message,
 )
-
-from dev_settings import dev_settings
 
 
 class FakeLLM:
@@ -72,6 +74,33 @@ class AdvisorChatServiceTests(unittest.TestCase):
             },
         }
 
+    def test_large_vietnamese_context_fits_real_token_budget(self):
+        from litellm import token_counter
+
+        from learnguard_backend.services.chat import CHAT_SYSTEM_PROMPT
+        from learnguard_backend.services.llm import LiteLLMClient, LLMService
+
+        context = {
+            "prediction": {**self.context, "student_key": "cd5053e77b15353b"},
+            "activity": {"details": "Hoạt động học tập của sinh viên. " * 1500},
+            "guidelines": "Hướng dẫn cố vấn học tập. " * 500,
+        }
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"direct_answer": "Có thể hỗ trợ.", "next_step_suggestion": "", "cited_features": []}', tool_calls=None), finish_reason="stop")],
+            model="openai/gpt-4o-mini", usage=None, _hidden_params={},
+        )
+        completion = Mock(return_value=response)
+        client = LiteLLMClient("openai/gpt-4o-mini", max_input_tokens=8000)
+        with patch("litellm.completion", completion):
+            _, _, _, model = AdvisorChatService(llm=LLMService(client)).reply(
+                session_id=1, user_message="Giải thích tình hình học tập?", history=[], context=context,
+            )
+        self.assertNotEqual(model, "fallback")
+        sent = completion.call_args.kwargs["messages"]
+        self.assertLessEqual(token_counter(model=client.model, messages=sent), client.max_input_tokens)
+        self.assertIn(CHAT_SYSTEM_PROMPT, sent[0]["content"])
+        self.assertIn("cd5053e77b15353b", sent[0]["content"])
+
     def test_quick_prompts_high_risk(self):
         prompts = AdvisorChatService.get_quick_prompts(self.context)
         self.assertIn("Tại sao sinh viên này có nguy cơ rớt môn rất cao?", prompts)
@@ -79,6 +108,16 @@ class AdvisorChatServiceTests(unittest.TestCase):
     def test_quick_prompts_default(self):
         prompts = AdvisorChatService.get_quick_prompts({"risk_score": 0.3})
         self.assertEqual(prompts, DEFAULT_QUICK_PROMPTS)
+
+    def test_unconfigured_llm_returns_plain_vietnamese_message(self):
+        with patch("learnguard_backend.services.llm.get_llm_service", side_effect=RuntimeError("LLMConfigurationError")):
+            reply, citations, tokens, model = AdvisorChatService().reply(
+                session_id=10, user_message="Giải thích?", history=[], context=self.context,
+            )
+        self.assertIn("không thể kết nối tới mô hình AI", reply)
+        self.assertNotIn("LLMConfigurationError", reply)
+        self.assertNotIn("SHAP", reply)
+        self.assertEqual((citations, tokens, model), ([], 0, "fallback"))
 
     def test_reply_success_with_evidence_matching(self):
         fake_llm = FakeLLM(
@@ -181,7 +220,7 @@ class AdvisorChatServiceTests(unittest.TestCase):
             "activity_available": True,
             "guidelines_available": True,
         }
-        reply, citations, tokens, model = service.reply(
+        reply, _citations, tokens, _model = service.reply(
             session_id=10,
             user_message="Tình hình nộp bài ra sao?",
             history=[],
@@ -335,6 +374,7 @@ class SQLChatRepositoryTests(unittest.TestCase):
 
         # Teach SQLite the PostgreSQL now() function
         from datetime import datetime, timezone
+
         from sqlalchemy import event
         @event.listens_for(self.engine, "connect")
         def _register_now(dbapi_conn, _):
@@ -353,17 +393,16 @@ class SQLChatRepositoryTests(unittest.TestCase):
         self.brief_repo = SQLBriefRepository(self.session_factory)
 
         # Seed a test user
-        with self.session_factory() as session:
-            with session.begin():
-                user = User(
-                    user_id=1,
-                    email="advisor@example.com",
-                    full_name="Advisor Test",
-                    role="advisor",
-                    password_hash="hash",
-                    active=True,
-                )
-                session.add(user)
+        with self.session_factory() as session, session.begin():
+            user = User(
+                user_id=1,
+                email="advisor@example.com",
+                full_name="Advisor Test",
+                role="advisor",
+                password_hash="hash",
+                active=True,
+            )
+            session.add(user)
 
     def tearDown(self):
         tables = [ChatMessage.__table__, ChatSession.__table__, Brief.__table__, User.__table__]
@@ -458,7 +497,7 @@ class SQLChatRepositoryTests(unittest.TestCase):
                 user_id=1,
             )
         )
-        msg1 = self.repo.add_message(
+        self.repo.add_message(
             ChatMessageRecord(
                 message_id=None,
                 session_id=session_rec.session_id,
@@ -466,7 +505,7 @@ class SQLChatRepositoryTests(unittest.TestCase):
                 content="Chào trợ lý",
             )
         )
-        msg2 = self.repo.add_message(
+        self.repo.add_message(
             ChatMessageRecord(
                 message_id=None,
                 session_id=session_rec.session_id,
@@ -496,7 +535,10 @@ class ChatAPIRouteRegistrationTests(unittest.TestCase):
 
 class SemanticLayerAndDualModeTests(unittest.TestCase):
     def test_semantic_layer_enrichment(self):
-        from learnguard_backend.services.chat_context import apply_semantic_layer, resolve_feature_semantics
+        from learnguard_backend.services.chat_context import (
+            apply_semantic_layer,
+            resolve_feature_semantics,
+        )
 
         sem = resolve_feature_semantics("clicks__n_clicks_before_cutoff")
         self.assertEqual(sem["ten"], "Tổng lượt tương tác học tập (VLE)")
@@ -579,7 +621,7 @@ class SemanticLayerAndDualModeTests(unittest.TestCase):
             "features": {"clicks__n_clicks_before_cutoff": 15},
         }
 
-        reply, citations, tokens, model = service.reply(
+        reply, citations, _tokens, _model = service.reply(
             session_id=1,
             user_message="Xin chào bạn",
             history=[],
@@ -625,7 +667,7 @@ class SemanticLayerAndDualModeTests(unittest.TestCase):
             },
         }
 
-        reply, citations, tokens, model = service.reply(
+        reply, citations, _tokens, _model = service.reply(
             session_id=1,
             user_message="Tại sao sinh viên này có nguy cơ rớt môn cao?",
             history=[],
@@ -732,7 +774,11 @@ class SemanticLayerAndDualModeTests(unittest.TestCase):
         self.assertEqual(citations[2]["observed_value"], 0)
 
     def test_system_prompt_guardrails_and_completeness_rules(self):
-        from learnguard_backend.services.chat import CHAT_SYSTEM_PROMPT, INTENT_DIRECTIVES, STRUCTURED_OUTPUT_PROMPT
+        from learnguard_backend.services.chat import (
+            CHAT_SYSTEM_PROMPT,
+            INTENT_DIRECTIVES,
+            STRUCTURED_OUTPUT_PROMPT,
+        )
 
         # Guardrail checks
         self.assertIn("Nguyên tắc đạo đức & Vai trò Cố vấn (Guardrail)", CHAT_SYSTEM_PROMPT)
@@ -930,7 +976,7 @@ class ChatSlidingWindowTests(unittest.TestCase):
             }
         }
 
-        reply, citations, tokens, model = service.reply(
+        _reply, _citations, _tokens, _model = service.reply(
             session_id=1,
             user_message="Câu hỏi mới nhất",
             history=self.history,

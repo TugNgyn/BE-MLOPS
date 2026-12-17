@@ -17,7 +17,6 @@ from passlib.hash import bcrypt
 from learnguard_backend.api.app import create_app
 from learnguard_backend.settings import BackendSettings
 
-
 JWT_SECRET = "jwt-secret-for-tests-only-32-chars"
 ADVISOR_EMAIL = "advisor@example.test"
 ADMIN_EMAIL = "admin@example.test"
@@ -192,7 +191,7 @@ class AuthEndpointTests(AuthenticatedTestCase):
         current_token = self.login().json()["access_token"]
         head, payload, signature = current_token.split(".")
         signature = ("A" if signature[0] != "A" else "B") + signature[1:]
-        tampered = ".".join((head, payload, signature))
+        tampered = f"{head}.{payload}.{signature}"
         for header, code in (
             (None, "AUTH_REQUIRED"), ("Basic invalid", "TOKEN_INVALID"),
             (f"Bearer {expired}", "TOKEN_EXPIRED"), (f"Bearer {tampered}", "TOKEN_INVALID"),
@@ -215,17 +214,28 @@ class AuthEndpointTests(AuthenticatedTestCase):
             db.execute("UPDATE users SET active = 0 WHERE user_id = 1")
         self.assertEqual(self.client.get("/auth/me", headers=headers).status_code, 401)
 
-    def test_advisor_is_denied_unknown_route_groups(self):
+    def test_advisor_is_denied_unlisted_routes(self):
         advisor, admin = self.bearer(), self.bearer(ADMIN_EMAIL)
-        with patch("learnguard_backend.api.auth.ADVISOR_ROUTE_GROUPS", {"auth", "briefs"}):
+        with patch("learnguard_backend.api.authorization.ADVISOR_ROUTES", {("GET", "/auth/me")}):
             response = self.client.get("/predictions?limit=0", headers=advisor)
             self.assertEqual(response.status_code, 403)
             self.assertEqual(response.json()["detail"]["code"], "FORBIDDEN")
             self.assertEqual(
                 self.client.get("/predictions?limit=0", headers=admin).status_code, 422
             )
-        self.assertEqual(self.client.get("/future-group", headers=advisor).status_code, 403)
-        self.assertEqual(self.client.get("/future-group", headers=admin).status_code, 404)
+        @self.app.get("/predictions/future-feature")
+        def future_feature():
+            return {"available": True}
+
+        self.assertEqual(self.client.get("/predictions/future-feature", headers=advisor).status_code, 403)
+        self.assertEqual(self.client.get("/predictions/future-feature", headers=admin).status_code, 200)
+
+    def test_advisor_cannot_access_model_card_or_monitoring(self):
+        advisor, admin = self.bearer(), self.bearer(ADMIN_EMAIL)
+        for path in ("/model-card", "/monitoring/status"):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path, headers=advisor).status_code, 403)
+                self.assertNotEqual(self.client.get(path, headers=admin).status_code, 403)
 
     def test_rbac_for_all_route_groups(self):
         advisor, admin = self.bearer(), self.bearer(ADMIN_EMAIL)
@@ -249,6 +259,20 @@ class AuthEndpointTests(AuthenticatedTestCase):
                     self.client.request(method, path, headers=admin).status_code,
                     allowed_status,
                 )
+
+    def test_manager_login_preserves_role_in_jwt_and_identity(self):
+        email = "manager@example.test"
+        with sqlite3.connect(self.db_path) as db:
+            db.execute(
+                "INSERT INTO users (email, full_name, role, password_hash) VALUES (?, ?, ?, ?)",
+                (email, "Example Manager", "manager", self.password_hash),
+            )
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(login.json()["role"], "manager")
+        identity = self.client.get("/auth/me", headers=self.bearer(email))
+        self.assertEqual(identity.status_code, 200, identity.text)
+        self.assertEqual(identity.json()["role"], "manager")
 
     def test_public_routes_and_other_paths(self):
         for path in ("/health", "/docs", "/redoc", "/openapi.json"):
@@ -303,8 +327,8 @@ class AuthSettingsTests(unittest.TestCase):
         self.assertTrue(settings.docs_enabled)
 
     def test_production_refuses_disabled_auth(self):
-        dev = dict(auth_required=False, dev_user_id=1, dev_user_email="dev@example.test",
-                   dev_user_role="admin")
+        dev = {"auth_required": False, "dev_user_id": 1, "dev_user_email": "dev@example.test",
+                   "dev_user_role": "admin"}
         for env in ("production", " Production "):
             with self.subTest(env=env), self.assertRaisesRegex(
                 ValueError, "AUTH_REQUIRED=false is not allowed when APP_ENV=production"

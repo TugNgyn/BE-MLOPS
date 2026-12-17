@@ -1,12 +1,87 @@
 """M10 logging, metrics, and audit-report contracts."""
 
-from dataclasses import dataclass, field
-from datetime import datetime
+import json
+import logging
+import math
+import re
+import sys
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from threading import Lock
 from time import perf_counter
 from typing import Any
+from uuid import uuid4
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+# Correlates every event written while one HTTP request is being served.
+request_id_var: ContextVar[str | None] = ContextVar("learnguard_request_id", default=None)
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+_REDACTED = "[redacted]"
+# Whole key names that identify a person or hold free text written by one.
+_PII_KEYS = frozenset({
+    "id_student", "student_id", "student_key", "name", "full_name", "display_name",
+    "phone", "address", "ip", "note", "feedback", "reason_text", "outcome_text",
+    "content", "message_text", "dsn", "database_url",
+    "needs_support", "main_barrier", "support_given",
+})
+# Key fragments that always mark a secret or an address (string values only, so
+# counters such as input_tokens survive).
+_PII_FRAGMENTS = ("email", "password", "secret", "token", "authorization", "api_key", "cookie")
+_SCRUBBERS = (
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[redacted-email]"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "[redacted-token]"),
+    (re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+"), "[redacted-token]"),
+    (re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/@]+@"), "[redacted-credentials]@"),
+    # Phone numbers and raw student ids; digits glued to letters or "-" (run ids) stay.
+    (re.compile(r"(?<![\w.-])\+?\d(?:[ .]?\d){7,}(?![\w-])"), "[redacted-number]"),
+)
+
+
+def _scrub(value: Any, key: str = "") -> Any:
+    """Return a JSON-safe copy of ``value`` with personal data removed."""
+    lowered = key.lower()
+    if value is not None and (
+        lowered in _PII_KEYS
+        or (isinstance(value, str) and any(part in lowered for part in _PII_FRAGMENTS))
+    ):
+        return _REDACTED
+    if isinstance(value, dict):
+        return {str(k): _scrub(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_scrub(item, key) for item in value]
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    text = str(value)
+    for pattern, replacement in _SCRUBBERS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _json_line(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False, allow_nan=False)
+
+
+class _StderrHandler(logging.StreamHandler):
+    """Writes the bare message to the current stderr, one JSON object per line."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.stream = sys.stderr
+        super().emit(record)
+
+
+_event_logger = logging.getLogger("learnguard_backend.events")
+if not _event_logger.handlers:
+    _event_logger.addHandler(_StderrHandler())
+    _event_logger.setLevel(logging.INFO)
+    _event_logger.propagate = False
 
 
 @dataclass
@@ -29,8 +104,56 @@ class RunSummary:
 
 class StructuredLogger:
     def log_event(self, event: EventRecord) -> None:
-        """TODO: emit structured logs while excluding sensitive data."""
-        raise NotImplementedError
+        """Emit one JSON line for ``event`` with personal data scrubbed."""
+        _event_logger.info(_json_line({
+            "event": event.event_name,
+            "occurred_at": event.occurred_at.isoformat(),
+            "request_id": request_id_var.get(),
+            "attributes": _scrub(event.attributes),
+        }))
+
+
+class RequestContextMiddleware:
+    """Assign a request id, echo it as X-Request-ID and log one event per request."""
+
+    _QUIET = ("/health", "/metrics")
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.logger = StructuredLogger()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        incoming = dict(scope["headers"]).get(b"x-request-id", b"").decode("latin-1")
+        request_id = incoming if _REQUEST_ID_RE.fullmatch(incoming) else uuid4().hex
+        token = request_id_var.set(request_id)
+        status = 500
+        started = perf_counter()
+
+        async def tag(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                message["headers"] = [
+                    *message.get("headers", []),
+                    (b"x-request-id", request_id.encode("ascii")),
+                ]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tag)
+        finally:
+            if scope["path"] not in self._QUIET:
+                # Route template only: concrete paths carry student keys.
+                self.logger.log_event(EventRecord("http_request", datetime.now(timezone.utc), {
+                    "method": scope["method"],
+                    "route": getattr(scope.get("route"), "path", "unmatched"),
+                    "status": status,
+                    "duration_ms": round((perf_counter() - started) * 1000, 1),
+                }))
+            request_id_var.reset(token)
 
 
 _HTTP_LABELS = ("method", "route", "status")
@@ -158,5 +281,9 @@ class MetricsMiddleware:
 
 
 def write_run_summary(summary: RunSummary, output_path: str) -> None:
-    """TODO: persist a machine-readable summary for one pipeline run."""
-    raise NotImplementedError
+    """Append one scrubbed JSON line describing a pipeline run to ``output_path``."""
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = _json_line({"request_id": request_id_var.get(), **_scrub(asdict(summary))})
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")

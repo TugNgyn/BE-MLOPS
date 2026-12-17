@@ -7,11 +7,22 @@ import subprocess
 import sys
 
 from passlib.hash import bcrypt
-
 from test_auth import ADMIN_EMAIL, ADVISOR_EMAIL, AuthDatabaseTestCase
 
 
 class SeedUsersTests(AuthDatabaseTestCase):
+    def test_additional_demo_accounts_are_idempotent(self):
+        extras = {}
+        for prefix, email in (("ADVISOR_B", "b@example.invalid"), ("ADVISOR_C", "c@example.invalid"), ("MANAGER", "manager@example.invalid")):
+            extras[f"SEED_{prefix}_EMAIL"] = email
+            extras[f"SEED_{prefix}_PASSWORD"] = secrets.token_urlsafe(18)
+        for _ in range(2):
+            result = self.run_seed(**extras)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.users()), 5)
+        self.assertEqual(sum(row[2] == "advisor" for row in self.users()), 3)
+        self.assertEqual(sum(row[2] == "manager" for row in self.users()), 1)
+
     def setUp(self):
         super().setUp()
         self.seed_env = {
