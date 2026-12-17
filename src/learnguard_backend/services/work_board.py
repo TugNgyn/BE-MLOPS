@@ -24,6 +24,13 @@ from learnguard_backend.db.entities import (
     WorkItem,
     WorkItemEvent,
 )
+from learnguard_backend.services.alert_history import (
+    STATE_ORDER,
+    Alert,
+    alert_states,
+    as_utc,
+    weekly_marker,
+)
 from learnguard_backend.services.oulad_signals import compute_signals
 from learnguard_backend.services.person_work import (
     contact_states,
@@ -107,6 +114,20 @@ class Analysis:
     codes: list[str]
     priority: str | None
     modules: int
+    state: str | None = None  # weekly data only, see alert_history
+    level: int = 0
+    weeks_open: int = 0
+    weekly_at: datetime | None = None  # latest weekly run of this person
+    reopened_at: datetime | None = None
+
+
+def _person_alert(modules: list[dict[str, Any]], alerts: dict[tuple[str, str, str], Alert]) -> Alert | None:
+    """The most urgent open alert of one person's modules (None state when all are closed)."""
+    found = [alerts[key] for m in modules
+             if (key := (m["code_module"], m["code_presentation"], m["student_key"])) in alerts]
+    if not found:
+        return None
+    return min(found, key=lambda a: (STATE_ORDER.get(a.state or "", 9), -a.level, -a.weeks_open))
 
 
 def analyse(
@@ -119,20 +140,24 @@ def analyse(
     student_person = {m["student_key"]: person for person, modules in modules_by_person.items()
                       for m in modules}
     follow_ups = contact_states(session, student_person)
+    alerts = alert_states(session, set(student_person))
     result: dict[str, Analysis] = {}
     for person, modules in modules_by_person.items():
         idle = missed = low = False
         affected = 0
+        flagged = False
         for module in modules:
-            found = signals.get((module["code_module"], module["code_presentation"], module["student_key"]))
-            module_has = module["flagged"]
+            key = (module["code_module"], module["code_presentation"], module["student_key"])
+            found = signals.get(key)
+            # With weekly data the model flag is "an alert is open", not the current score.
+            module_has = alerts[key].state is not None if key in alerts else module["flagged"]
+            flagged = flagged or module_has
             if found is not None:
                 idle, missed, low = idle or found.idle14, missed or found.missed_deadline, low or found.low_score
                 module_has = module_has or found.idle14 or found.missed_deadline or found.low_score
             affected += module_has
         follow_up = follow_ups.get(person, ("", None, None))[2]
         due = follow_up is not None and follow_up <= clock.today
-        flagged = any(module["flagged"] for module in modules)
         codes = []
         if idle and missed:
             codes.append("idle14_missed")
@@ -147,14 +172,27 @@ def analyse(
         if flagged:
             codes.append("model_flag")
         priority = "P1" if (idle and missed) or low or due else "P2" if (idle or missed or flagged) else None
-        result[person] = Analysis(codes, priority, affected)
+        alert = _person_alert(modules, alerts)
+        result[person] = Analysis(codes, priority, affected) if alert is None else Analysis(
+            codes, priority, affected, alert.state, alert.level, alert.weeks_open,
+            max(alerts[key].scored_at for m in modules
+                if (key := (m["code_module"], m["code_presentation"], m["student_key"])) in alerts),
+            alert.reopened_at)
     return result
 
 
-def _rank_key(item: WorkItem, today: date) -> tuple[int, int, int, int, date, int]:
-    """Same priority first: new, more modules, model flag, longest waiting."""
+def _rank_key(
+    item: WorkItem, today: date, analysis: dict[str, Analysis],
+) -> tuple[int, int, int, int, int, int, int, date, int]:
+    """Same priority first: alert state, new, more modules, model flag, longest waiting.
+
+    Without weekly data every state is None, so the alert terms are equal for all items.
+    """
     new = (today - item.created_day).days <= 1
-    return (_PRIORITY_RANK[item.priority], 0 if new else 1, -item.signal_modules,
+    found = analysis.get(item.person_key)
+    state = (1, 0, 0) if found is None or found.state is None else (
+        STATE_ORDER[found.state], -found.level, -found.weeks_open)
+    return (_PRIORITY_RANK[item.priority], *state, 0 if new else 1, -item.signal_modules,
             0 if "model_flag" in item.reasons else 1, item.created_day, item.id or 0)
 
 
@@ -226,7 +264,10 @@ def refresh_board(
     modules_by_person: dict[str, list[dict[str, Any]]],
 ) -> bool:
     """Recompute this advisor's items when the board day or the roster changed."""
-    roster = _roster_hash(list(modules_by_person))
+    # A weekly run re-opens the refresh on the same board day; baseline data leaves the hash as is.
+    marker = weekly_marker(session, {m["code_presentation"]
+                                     for modules in modules_by_person.values() for m in modules})
+    roster = _roster_hash([*modules_by_person, *([marker] if marker else [])])
     state = _lock_state(session, advisor_id)
     if state.board_day == clock.today and state.roster_hash == roster:
         return False
@@ -311,14 +352,14 @@ def refresh_board(
             _move(item, "week", today)
             item.position = _END
             _event(session, item, None, "auto_week", "today", "week")
-    p1_today = sorted((i for i in system if i.board_column == "today"), key=lambda i: _rank_key(i, today))
+    p1_today = sorted((i for i in system if i.board_column == "today"), key=lambda i: _rank_key(i, today, analysis))
     for item in p1_today[TODAY_SYSTEM_CAP:]:
         _move(item, "week", today)
         item.position = _END
         _event(session, item, None, "auto_week", "today", "week")
     free = TODAY_SYSTEM_CAP - min(len(p1_today), TODAY_SYSTEM_CAP)
     waiting = sorted((i for i in system if i.board_column == "week" and i.priority == "P1"),
-                     key=lambda i: _rank_key(i, today))
+                     key=lambda i: _rank_key(i, today, analysis))
     for item in waiting[:free]:
         _move(item, "today", today)
         item.position = _END
@@ -331,7 +372,7 @@ def refresh_board(
             item.position = _END
             _event(session, item, None, "auto_backlog", "week", "backlog")
 
-    _renumber(session, advisor_id, open_items, today)
+    _renumber(session, advisor_id, open_items, today, analysis)
     state.board_day, state.roster_hash = today, roster
     return True
 
@@ -354,6 +395,12 @@ def _suppressed(last: WorkItem | None, found: Analysis, today: date) -> bool:
     """A recent contact or dismissal keeps a person off the board unless a follow-up is due."""
     if last is None or "follow_up_due" in found.codes or last.done_day is None:
         return False
+    # A rise reported by a weekly run after the item was finished reopens it.
+    if found.state == "escalated" and found.weekly_at and as_utc(last.updated_at) < found.weekly_at:
+        return False
+    # A reopened case stays reopened when a later week drops back.
+    if found.state and found.reopened_at and as_utc(last.updated_at) < found.reopened_at:
+        return False
     days = (today - last.done_day).days
     return (last.done_kind == "contacted" and days < CONTACTED_SUPPRESS_DAYS) or (
         last.done_kind == "dismissed" and days < DISMISSED_SUPPRESS_DAYS)
@@ -361,15 +408,17 @@ def _suppressed(last: WorkItem | None, found: Analysis, today: date) -> bool:
 
 def _update_from_signals(session: Session, item: WorkItem, found: Analysis, today: date) -> None:
     labels = [label for label in item.labels]
+    # Weekly data: a model item only clears because it was handled, never because it recovered.
+    handled = found.weekly_at is not None and "model_flag" in item.reasons
     if item.source == "system":
         if found.priority is None:
             if not item.touched:
                 before = item.board_column
                 _finish(item, "recovered", today)
-                item.note = "Tự phục hồi"
+                item.note = "Đã xử lý" if handled else "Tự phục hồi"
                 _event(session, item, None, "auto_recovered", before, "done")
                 return
-            if "recovered" not in labels:
+            if "recovered" not in labels and not handled:
                 labels.append("recovered")
                 _event(session, item, None, "label_recovered", item.board_column, item.board_column)
             item.labels = labels
@@ -388,14 +437,15 @@ def _update_from_signals(session: Session, item: WorkItem, found: Analysis, toda
     item.labels = labels
 
 
-def _renumber(session: Session, advisor_id: int, open_items: dict[str, WorkItem], today: date) -> None:
+def _renumber(session: Session, advisor_id: int, open_items: dict[str, WorkItem], today: date,
+              analysis: dict[str, Analysis]) -> None:
     """Rank the untouched items of each column; touched items keep their place."""
     session.flush()
     for column in OPEN_COLUMNS:
         members = sorted((i for i in open_items.values() if i.board_column == column),
                          key=lambda i: (i.position, i.id))
         fixed = {index: item for index, item in enumerate(members) if item.touched or item.source == "advisor"}
-        loose = sorted((i for i in members if i not in fixed.values()), key=lambda i: _rank_key(i, today))
+        loose = sorted((i for i in members if i not in fixed.values()), key=lambda i: _rank_key(i, today, analysis))
         ordered = iter(loose)
         for index in range(len(members)):
             item = fixed.get(index) or next(ordered)
@@ -413,12 +463,18 @@ def _labels(item: WorkItem, today: date) -> list[str]:
     return labels
 
 
-def item_view(item: WorkItem, modules: list[dict[str, Any]], today: date) -> dict[str, Any]:
+def item_view(
+    item: WorkItem, modules: list[dict[str, Any]], today: date, alert: Alert | None = None,
+) -> dict[str, Any]:
     end = item.done_day if item.done_kind and item.done_day else today
+    state = None if alert is None or item.done_kind else alert.state
+    weekly_label = {"model_flag": "Mô hình gắn cờ"} if alert else {}
     return {
         "id": item.id, "person_key": item.person_key, "column": item.board_column,
         "priority": item.priority, "source": item.source,
-        "reasons": [{"code": code, "label": REASON_LABELS[code]} for code in item.reasons],
+        "reasons": [{"code": code, "label": weekly_label.get(code, REASON_LABELS[code])}
+                    for code in item.reasons],
+        "alert_state": state, "weeks_open": alert.weeks_open if alert and state else None,
         "pinned": item.pinned, "position": item.position, "snoozed_until": item.snoozed_until,
         "dismiss_reason": item.dismiss_reason, "done_kind": item.done_kind,
         "labels": _labels(item, today), "age_days": (end - item.created_day).days,
@@ -435,6 +491,7 @@ def board_view(
     ).order_by(WorkItem.position, WorkItem.id))
     columns: dict[str, list[dict[str, Any]]] = {column: [] for column in COLUMNS}
     done: list[WorkItem] = []
+    alerts = alert_states(session, {m["student_key"] for modules in modules_by_person.values() for m in modules})
     for item in items:
         if item.person_key not in modules_by_person:
             continue  # reassigned away: no longer this advisor's to see
@@ -442,7 +499,8 @@ def board_view(
             done.append(item)
         else:
             columns[item.board_column].append(
-                item_view(item, modules_by_person[item.person_key], clock.today))
+                item_view(item, modules_by_person[item.person_key], clock.today,
+                          _person_alert(modules_by_person[item.person_key], alerts)))
     done.sort(key=lambda i: (i.done_day or clock.today, i.id), reverse=True)
     columns["done"] = [item_view(i, modules_by_person[i.person_key], clock.today) for i in done]
     return {
@@ -506,6 +564,10 @@ def apply_change(
         _event(session, item, actor_id, action, before, target, detail)
     if pinned is not None:
         _event(session, item, actor_id, "pinned" if pinned else "unpinned", before, target, detail)
+
+
+def person_alert(session: Session, modules: list[dict[str, Any]]) -> Alert | None:
+    return _person_alert(modules, alert_states(session, {m["student_key"] for m in modules}))
 
 
 def create_manual_item(

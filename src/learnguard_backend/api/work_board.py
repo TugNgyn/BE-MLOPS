@@ -25,6 +25,7 @@ from learnguard_backend.services.work_board import (
     item_view,
     manager_metrics,
     owned_item,
+    person_alert,
     read_clock,
     refresh_board,
     resolve_presentation,
@@ -70,6 +71,8 @@ class ItemOut(BaseModel):
     age_days: int
     note: str | None
     modules: list[ModuleOut]
+    alert_state: str | None = None
+    weeks_open: int | None = None
 
 
 class BoardOut(BaseModel):
@@ -209,7 +212,8 @@ def register_work_board(
                 session.flush()
                 _audit(session, actor, "board_item_update", "work_item", str(item_id),
                        {"fields": sorted(body.model_fields_set)})
-                return ItemOut(**item_view(item, roster[item.person_key], clock.today))
+                return ItemOut(**item_view(item, roster[item.person_key], clock.today,
+                                           person_alert(session, roster[item.person_key])))
         except BoardError as error:
             raise _http(error) from None
 
@@ -227,7 +231,8 @@ def register_work_board(
                 )
                 _audit(session, actor, "board_item_create", "work_item", str(item.id),
                        {"column": body.column})
-                return ItemOut(**item_view(item, roster[body.person_key], clock.today))
+                return ItemOut(**item_view(item, roster[body.person_key], clock.today,
+                                           person_alert(session, roster[body.person_key])))
         except BoardError as error:
             raise _http(error) from None
 

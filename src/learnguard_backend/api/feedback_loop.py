@@ -44,6 +44,7 @@ from learnguard_backend.db.entities import (
     StudentOutcome,
     User,
 )
+from learnguard_backend.services.alert_history import BASELINE_CUTOFF
 from learnguard_backend.services.outcomes import replayed_results
 from learnguard_backend.settings import BackendSettings
 
@@ -319,8 +320,10 @@ def register_feedback_loop(
                                  "Mô hình đã đưa sinh viên này vào danh sách.")
                 if session.scalar(select(ManualFlag.flag_id).where(
                     *_by_profile(ManualFlag, key), ManualFlag.advisor_id == actor.user_id,
-                    ManualFlag.prediction_run_id == prediction.run_id,
-                )) is not None:
+                    # A weekly re-score keeps the advisor's flag (BE-20).
+                    *([] if prediction.cutoff_day > BASELINE_CUTOFF
+                      else [ManualFlag.prediction_run_id == prediction.run_id]),
+                ).limit(1)) is not None:
                     raise exists
                 row = ManualFlag(
                     **_profile(*key), **_snapshot(prediction),
