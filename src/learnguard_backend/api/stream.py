@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -23,6 +23,8 @@ from learnguard_backend.db.entities import (
 
 HEARTBEAT_TIMEOUT = timedelta(seconds=30)
 RECENT_COMMANDS = 10
+OPEN_STATUSES = ("pending", "running")
+STALE_MESSAGE = "Dịch vụ stream ngừng hoạt động; lệnh này đã bị hủy để nhận lệnh mới."
 
 
 class StreamCommandIn(BaseModel):
@@ -38,6 +40,10 @@ def _row(row: Any) -> dict[str, Any]:
     values = {column.name: getattr(row, column.name) for column in row.__table__.columns}
     return {name: _utc(value).isoformat() if isinstance(value, datetime) else value
             for name, value in values.items()}
+
+
+def _online(status: StreamStatus | None) -> bool:
+    return status is not None and datetime.now(UTC) - _utc(status.heartbeat_at) < HEARTBEAT_TIMEOUT
 
 
 def _in_progress() -> HTTPException:
@@ -58,8 +64,7 @@ def register_stream(app: FastAPI, session_factory: sessionmaker[Session] | None 
         with factory()() as session:
             status = session.get(StreamStatus, 1)
             return {
-                "service_online": status is not None
-                and datetime.now(UTC) - _utc(status.heartbeat_at) < HEARTBEAT_TIMEOUT,
+                "service_online": _online(status),
                 "current_day": status.current_day if status else None,
                 "days": [_row(row) for row in session.scalars(
                     select(StreamDailyStats).order_by(StreamDailyStats.sim_day))],
@@ -75,8 +80,13 @@ def register_stream(app: FastAPI, session_factory: sessionmaker[Session] | None 
     ) -> dict[str, Any]:
         try:
             with factory().begin() as session:
-                if session.scalar(select(StreamCommand.id).where(
-                        StreamCommand.status.in_(("pending", "running"))).limit(1)) is not None:
+                is_open = StreamCommand.status.in_(OPEN_STATUSES)
+                if not _online(session.get(StreamStatus, 1)):
+                    # A dead service never closes its commands. The UPDATE runs before the
+                    # insert below, so the one-open-command index stays satisfied.
+                    session.execute(update(StreamCommand).where(is_open).values(
+                        status="failed", finished_at=datetime.now(UTC), message=STALE_MESSAGE))
+                elif session.scalar(select(StreamCommand.id).where(is_open).limit(1)) is not None:
                     raise _in_progress()
                 command = StreamCommand(action=body.action, status="pending",
                                         requested_by=actor.user_id, requested_at=datetime.now(UTC))
