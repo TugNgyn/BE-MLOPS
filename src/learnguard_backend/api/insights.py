@@ -51,6 +51,11 @@ from learnguard_backend.services.action_data import (
     last_contact,
     reasons_of,
 )
+from learnguard_backend.services.alert_history import (
+    BASELINE_CUTOFF,
+    STATE_ORDER,
+    alert_states,
+)
 from learnguard_backend.services.csv_export import render_csv
 from learnguard_backend.services.person_work import (
     LEVEL_RANK,
@@ -706,6 +711,7 @@ def register_insights(
                 AdvisorAssignment.student_key == MLPrediction.student_key))
             .where(*_scope(MLPrediction, code_module, code_presentation))
         ).all()
+        alerts = alert_states(session, {row.student_key for row in predictions})
         interventions = session.execute(
             select(
                 Intervention.code_module,
@@ -724,6 +730,9 @@ def register_insights(
             cases = by_student.get(key_of(row), [])
             needs = (row.status == "scored" and row.risk_score is not None
                      and row.threshold is not None and row.risk_score >= row.threshold)
+            # An open case that was once at the threshold still needs contact (BE-20).
+            alert = alerts.get(key_of(row))
+            needs = needs or (alert is not None and alert.state is not None and alert.peak == 2)
             reached = any(case.contacted_at is not None for case in cases)
             recent = any(case.contacted_at is not None and
                          (case.contacted_at.replace(tzinfo=timezone.utc) if case.contacted_at.tzinfo is None
@@ -918,10 +927,16 @@ def register_insights(
                         StudentDeferral.prediction_run_id == MLPrediction.run_id,
                         StudentDeferral.reason_code.in_(("already_supported", "not_needed")),
                     )),
-                    ~suppressed, *scope,
+                    ~suppressed, MLPrediction.cutoff_day <= BASELINE_CUTOFF, *scope,
             )
+            weekly_rows = list(session.scalars(select(MLPrediction).where(
+                MLPrediction.cutoff_day > BASELINE_CUTOFF, *scope)))
+            alerts = alert_states(session, {row.student_key for row in weekly_rows})
             candidates = [row for row in session.scalars(query)
                           if key_of(row) not in due_follow_ups]
+            candidates += [row for row in weekly_rows
+                           if row.status == "scored" and alerts[key_of(row)].state is not None
+                           and key_of(row) not in due_follow_ups]
             due_rows = list(due_follow_ups.values())
             review_rows = [
                 row for row in session.scalars(
@@ -938,9 +953,14 @@ def register_insights(
                 | {key_of(row) for row in review_rows},
             )
             trends = {key: trend_of(values)[0] for key, values in series.items()}
-            candidates.sort(key=lambda row: (
-                -row.risk_score, trends.get(key_of(row)) != "rising", key_of(row),  # type: ignore[operator]
-            ))
+            def order(row: MLPrediction) -> tuple:
+                alert = alerts.get(key_of(row))
+                state = (1, 0, 0) if alert is None or alert.state is None else (
+                    STATE_ORDER[alert.state], -alert.level, -alert.weeks_open)
+                return (*state, -row.risk_score, trends.get(key_of(row)) != "rising",  # type: ignore[operator]
+                        key_of(row))
+
+            candidates.sort(key=order)
 
             def item(row: MLPrediction) -> dict[str, Any]:
                 scored = row.status == "scored"
@@ -949,6 +969,9 @@ def register_insights(
                     "status": row.status,
                     "trend": trends.get(key_of(row), "unknown"),
                 }
+                alert = alerts.get(key_of(row))
+                if alert is not None and alert.state is not None:
+                    result.update(alert_state=alert.state, weeks_open=alert.weeks_open)
                 if actor.role == "advisor":
                     band = risk_band(row.risk_score, row.threshold) if scored else "unknown"
                     result["risk_level"] = {
@@ -971,6 +994,7 @@ def register_insights(
             )
             keys = {key_of(row) for row in listed}
             runs = {key_of(row): row.run_id for row in listed}
+            weekly = set(alerts)
             deferrals: dict[tuple[str, str, str], Any] = {}
             assessments: dict[tuple[str, str, str], Any] = {}
             if keys:
@@ -984,7 +1008,7 @@ def register_insights(
                         ).in_(batch)).order_by(model.created_at.desc(), identifier.desc()))
                         for record in records:
                             key = key_of(record)
-                            if record.prediction_run_id == runs[key] and key not in target:  # type: ignore[attr-defined]
+                            if (key in weekly or record.prediction_run_id == runs[key]) and key not in target:  # type: ignore[attr-defined]
                                 target[key] = record
 
             def entry(row: MLPrediction) -> dict[str, Any]:
@@ -1047,6 +1071,11 @@ def register_insights(
                     "flagged_modules": flagged,
                     "total_modules": total,
                 })
+                open_states = [m for m in members if "alert_state" in m]
+                if open_states:  # the person shows the most urgent state of their modules
+                    urgent = min(open_states, key=lambda m: STATE_ORDER[m["alert_state"]])
+                    items[-1].update(alert_state=urgent["alert_state"],
+                                     weeks_open=max(m["weeks_open"] for m in open_states))
             for rank, listed_item in enumerate(items, start=1):
                 listed_item["rank"] = rank
             needs_review = [

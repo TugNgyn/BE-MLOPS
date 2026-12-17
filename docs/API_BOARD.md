@@ -62,6 +62,24 @@ Placement, on each board day or roster change (done under a per-advisor lock):
 7. A dismissed person stays off the board 14 days, a contacted person 7 days, unless a follow-up is due.
 8. When a person is reassigned the open item moves to the new advisor; when the assignment is removed it closes.
 
+### Weekly re-scoring (BE-20)
+
+A prediction with `cutoff_day > 27` comes from the weekly stream. Baseline data behaves as above.
+An alert (near or above the threshold, from `ml_risk_trajectory` since `cutoff_day` 27) is then an open
+case until handled; a lower score never closes it. Board items and `GET /priority-list` rows carry the
+optional `alert_state` and `weeks_open` (no score or threshold):
+
+- `escalated`: level above last week's, or above the level when it was handled (this reopens it);
+- `new`: first alert this week;
+- `carried`: open from earlier weeks (`weeks_open` weeks);
+- `below_threshold`: open, currently under the near-threshold band.
+
+Handled means a recorded intervention, a disagreement not followed by a later "agree", or an
+`already_supported` / `not_needed` deferral. These and manual flags hold across weekly runs; due follow-ups
+return as before. Within one priority the order is the list above, then higher level, then longer open.
+A weekly run or a new decision refreshes the board on the same day. Coverage `needing_contact` also counts
+open cases that once reached the threshold.
+
 Saving a status update on the intervention endpoints moves the person's open item: `closed` goes to done
 (`closed`), `contacted` goes to done (`contacted`), a future follow-up date snoozes the item until that date.
 
