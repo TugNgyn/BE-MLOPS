@@ -542,7 +542,8 @@ copies of the ML repository's files. Change both repositories together.
 
 ## Deployment notes
 
-Run `alembic upgrade head` (revisions `6d7e8f901234`, `7e8f90123456`, `8f9012345678` and
+Run `alembic upgrade head` (revisions `6d7e8f901234` (support tracking), `6f7a8b9c0d1e`,
+`7e8f90123456`, `8f9012345678`,
 `9a0123456789`, `ab1234567890` and `bc2345678901`). Downgrading
 `9a0123456789` deletes the feedback-loop data; downgrading `bc2345678901`
 deletes saved weekly capacities.
@@ -650,6 +651,11 @@ transactionally while any account has the manager role.
 | `POST /predictions/{code_module}/{code_presentation}/{student_key}/rescore/{request_id}/confirm` | 403 | 403 | Allow |
 | `GET /predictions/{code_module}/{code_presentation}/{student_key}/rescores` | 403 | 403 | Allow |
 | `GET /predictions/{code_module}/{code_presentation}/{student_key}/activity` | Assigned only | 403 | Allow |
+| `GET /predictions/{code_module}/{code_presentation}/{student_key}/support` | Assigned only | 403 | Allow |
+| `POST /predictions/{code_module}/{code_presentation}/{student_key}/support` | Assigned only | 403 | Allow |
+| `GET /predictions/{code_module}/{code_presentation}/{student_key}/history` | Assigned only | 403 | Allow |
+| `GET /predictions/{code_module}/{code_presentation}/class-statistics` | Assigned class | 403 | Allow |
+| `GET /admin/statistics` | 403 | 403 | Allow |
 | `GET /predictions/by-student/{student_key}` | Assigned only | 403 | Allow |
 | `POST /briefs/generate` | Assigned only | 403 | Allow |
 | `GET /briefs/{brief_id}` | Assigned only | 403 | Allow |

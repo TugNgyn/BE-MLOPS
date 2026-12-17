@@ -73,7 +73,7 @@ class CoursePanelTests(unittest.TestCase):
                 self.assertEqual(response.json(), {
                     "model_version": "m2", "model_name": "logistic_regression",
                     "data_snapshot_date": "2026-10-31", "trained_at": "2026-11-19T01:00:00Z",
-                    "last_scored_at": None, "current_presentation": "2014J",
+                    "last_scored_at": None, "current_presentation": "2014B",
                     "available_presentations": [],
                 })
                 self.assertNotIn("0.31", response.text)
@@ -90,8 +90,8 @@ class CoursePanelTests(unittest.TestCase):
         self.assertIsNone(body["model_name"])
         empty = self._get("/system/info", "manager").json()
         self.assertEqual(empty.pop("available_presentations"), [])
-        self.assertEqual(set(empty.values()), {None, "2014J"})
-        self.assertEqual(empty["current_presentation"], "2014J")
+        self.assertEqual(set(empty.values()), {None, "2014B"})
+        self.assertEqual(empty["current_presentation"], "2014B")
 
     def test_llm_health_is_admin_only(self) -> None:
         for role in ("advisor", "manager"):

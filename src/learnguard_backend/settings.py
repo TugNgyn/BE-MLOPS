@@ -12,7 +12,7 @@ ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 @dataclass(frozen=True)
 class BackendSettings:
-    current_presentation: str = "2014J"
+    current_presentation: str = "2014B"
     database_url: str = ""
     jwt_secret: str = ""
     auth_required: bool = True
@@ -28,7 +28,6 @@ class BackendSettings:
     llm_api_key: str | None = None
     llm_model: str = "gemini-3.8-flash"
     llm_api_base: str | None = None
-    llm_reasoning_effort: str | None = None
     llm_fallback_model: str | None = None
     llm_fallback_api_key: str | None = None
     llm_fallback_api_base: str | None = None
@@ -37,11 +36,14 @@ class BackendSettings:
     llm_max_retries: int = 2
     llm_max_input_tokens: int = 8000
     llm_max_output_tokens: int = 1000
+    llm_reasoning_effort: str | None = None
+    llm_reasoning_token_reserve: int = 0
     chat_history_window_pairs: int = 3
     # Demo-only deterministic LLM fault switch: the mode is ignored unless the
     # enable flag is set (docs/ai-failure-handling.md).
     llm_fault_injection_enabled: bool = False
     llm_fault_mode: str = ""
+    demo_control_enabled: bool = False
     # Explicit serving artifacts; empty disables advisor-triggered ML inference.
     ml_rescore_snapshot: str = ""
     ml_rescore_training_snapshot: str = ""
@@ -110,8 +112,10 @@ class BackendSettings:
         load_dotenv(dotenv_path=ENV_FILE, override=False)
 
         reasoning_effort = os.getenv("LLM_REASONING_EFFORT") or None
-        if reasoning_effort is not None and reasoning_effort not in {"low", "medium", "high", "none"}:
-            raise ValueError("LLM_REASONING_EFFORT must be low, medium, high, or none.")
+        if reasoning_effort is not None and reasoning_effort not in {
+            "none", "minimal", "low", "medium", "high", "xhigh", "max"
+        }:
+            raise ValueError("LLM_REASONING_EFFORT must be none, minimal, low, medium, high, xhigh, or max.")
 
         try:
             timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
@@ -121,6 +125,7 @@ class BackendSettings:
             max_retries = int(os.getenv("LLM_MAX_RETRIES", "2"))
             max_input_tokens = int(os.getenv("LLM_MAX_INPUT_TOKENS", "8000"))
             max_output_tokens = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "1000"))
+            reasoning_token_reserve = int(os.getenv("LLM_REASONING_TOKEN_RESERVE", "0"))
             chat_history_window_pairs = int(
                 os.getenv("CHAT_HISTORY_WINDOW_PAIRS", "3")
             )
@@ -129,7 +134,7 @@ class BackendSettings:
                 "LLM_TIMEOUT_SECONDS and LLM_FALLBACK_TIMEOUT_SECONDS must be "
                 "numeric, and "
                 "LLM_MAX_RETRIES, LLM_MAX_INPUT_TOKENS, LLM_MAX_OUTPUT_TOKENS, "
-                "and CHAT_HISTORY_WINDOW_PAIRS must be integers."
+                "LLM_REASONING_TOKEN_RESERVE and CHAT_HISTORY_WINDOW_PAIRS must be integers."
             ) from exc
 
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -147,6 +152,10 @@ class BackendSettings:
             raise ValueError("LLM_MAX_INPUT_TOKENS must be greater than zero.")
         if max_output_tokens <= 0:
             raise ValueError("LLM_MAX_OUTPUT_TOKENS must be greater than zero.")
+        if reasoning_token_reserve < 0 or reasoning_token_reserve >= max_output_tokens:
+            raise ValueError(
+                "LLM_REASONING_TOKEN_RESERVE must be non-negative and less than LLM_MAX_OUTPUT_TOKENS."
+            )
         if chat_history_window_pairs <= 0:
             raise ValueError(
                 "CHAT_HISTORY_WINDOW_PAIRS must be greater than zero."
@@ -166,7 +175,7 @@ class BackendSettings:
             raise ValueError("EVAL_JUDGE_SAMPLE must be an integer.") from exc
 
         return cls(
-            current_presentation=os.getenv("CURRENT_PRESENTATION", "2014J"),
+            current_presentation=os.getenv("CURRENT_PRESENTATION", "2014B"),
             database_url=(
                 os.getenv("DATABASE_URL") or os.getenv("LEARNGUARD_PG_DSN", "")  # type: ignore[arg-type]
             ),
@@ -195,9 +204,11 @@ class BackendSettings:
             llm_max_retries=max_retries,
             llm_max_input_tokens=max_input_tokens,
             llm_max_output_tokens=max_output_tokens,
+            llm_reasoning_token_reserve=reasoning_token_reserve,
             chat_history_window_pairs=chat_history_window_pairs,
             llm_fault_injection_enabled=_read_bool("LLM_FAULT_INJECTION_ENABLED"),
             llm_fault_mode=os.getenv("LLM_FAULT_MODE", ""),
+            demo_control_enabled=_read_bool("DEMO_CONTROL_ENABLED"),
             ml_rescore_training_snapshot=os.getenv("ML_RESCORE_TRAINING_SNAPSHOT", ""),
             ml_rescore_snapshot=os.getenv("ML_RESCORE_SNAPSHOT", ""),
             ml_rescore_model_dir=os.getenv("ML_RESCORE_MODEL_DIR", ""),

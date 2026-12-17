@@ -30,6 +30,7 @@ from learnguard_backend.db.entities import (
 )
 
 STUDENT_PATH = "/predictions/{code_module}/{code_presentation}/{student_key}"
+CLASS_STATISTICS_PATH = "/predictions/{code_module}/{code_presentation}/class-statistics"
 COVERAGE_ROUTE = ("GET", "/coverage/summary")
 # Aggregates a manager may read. Coverage handles privacy for filtered requests.
 MANAGER_AGGREGATE_ROUTES = {COVERAGE_ROUTE, ("GET", "/coverage/export.csv"), ("GET", "/observations/summary"),
@@ -45,6 +46,7 @@ ADVISOR_ROUTES = {
     ("GET", "/predictions"),
     ("GET", "/predictions/stats"),
     ("GET", "/predictions/export.csv"),
+    ("GET", CLASS_STATISTICS_PATH),
     ("GET", "/predictions/by-student/{student_key}"),
     ("GET", "/priority-list"),
     ("GET", "/priority-list/export.csv"),
@@ -58,6 +60,9 @@ ADVISOR_ROUTES = {
     ("GET", STUDENT_PATH),
     ("GET", STUDENT_PATH + "/activity"),
     ("GET", STUDENT_PATH + "/trajectory"),
+    ("GET", STUDENT_PATH + "/support"),
+    ("POST", STUDENT_PATH + "/support"),
+    ("GET", STUDENT_PATH + "/history"),
     ("GET", STUDENT_PATH + "/brief"),
     ("GET", STUDENT_PATH + "/interventions"),
     ("POST", STUDENT_PATH + "/interventions"),
@@ -165,7 +170,14 @@ class Authorization:
             raise _forbidden()
 
         params = request.path_params
-        if "code_module" in params:
+        if route == ("GET", CLASS_STATISTICS_PATH):
+            # Class aggregates: any current assignment in that module and presentation.
+            with self._session() as session:
+                _check_assignment(session, _assignment_query(actor.user_id, self.current_presentation).where(
+                    AdvisorAssignment.code_module == params["code_module"],
+                    AdvisorAssignment.code_presentation == params["code_presentation"],
+                ))
+        elif "code_module" in params:
             self.require_student(actor, *(params[field] for field in PROFILE_FIELDS))
         elif "person_key" in params:
             # A person is reachable only through a module the advisor is assigned.

@@ -32,6 +32,12 @@ PROVISIONAL_NOTE = (
     "Kết quả TẠM THỜI: dự đoán ở trạng thái manual_review, cố vấn phải xem "
     "xét thủ công trước khi kết luận."
 )
+MANUAL_REVIEW_NOTE = (
+    "Mô hình chưa đủ chắc chắn để kết luận về hồ sơ này. "
+    "Hệ thống không gọi LLM và không tạo lời khuyên can thiệp tự động. "
+    "Cố vấn cần đối chiếu dữ liệu học tập, xác minh thông tin với sinh viên "
+    "và bổ sung dữ liệu trước khi đánh giá lại."
+)
 INSUFFICIENT_DATA_NOTE = (
     "Không gọi mô hình AI: dự đoán ở trạng thái insufficient_data (thiếu dữ "
     "liệu học tập/hành vi đầu vào) nên mọi phân tích tự động sẽ không có cơ sở. "
@@ -253,12 +259,15 @@ def build_context(record: Any) -> dict[str, Any]:
 class AdvisorBriefService:
     """Generates advisor brief drafts through the shared LLM service."""
 
-    def __init__(self, llm: LLMService | Any | None = None) -> None:
+    def __init__(self, llm: LLMService | Any | None = None, llm_resolver: Any = None) -> None:
         # ``llm`` may be any object exposing ``complete(messages, **options)``
         # returning an ``LLMResponse``; tests inject fakes here.
         self._llm = llm
+        self._llm_resolver = llm_resolver
 
     def _llm_service(self) -> Any:
+        if self._llm_resolver is not None:
+            return self._llm_resolver()
         if self._llm is None:
             from learnguard_backend.services.llm import get_llm_service
 
@@ -278,13 +287,14 @@ class AdvisorBriefService:
 
         Never raises: any LLM/config/parse failure returns an explicit
         ``fallback_review`` result without fabrication. ``insufficient_data``
-        predictions never reach the LLM; ``manual_review`` output is marked
-        provisional.
+        and ``manual_review`` predictions never reach the LLM.
         """
         if not context:
             return self.make_fallback(prediction_id, "missing_prediction_context")
         if context.get("status") == PREDICTION_INSUFFICIENT_DATA:
             return self.make_insufficient_data(prediction_id, context)
+        if context.get("status") == PREDICTION_MANUAL_REVIEW:
+            return self.make_manual_review(prediction_id, context)
         try:
             prompt, provenance = brief_prompt()
         except OSError:
@@ -339,7 +349,7 @@ class AdvisorBriefService:
                 "[AdvisorBrief.generate] Calling LLM model '%s'...",
                 getattr(llm, "model_name", "unknown"),
             )
-            response = llm.complete(messages, temperature=1.0)
+            response = llm.complete(messages, temperature=1.0, response_format={"type": "json_object"})
             logger.info(
                 "[AdvisorBrief.generate SUCCESS] Generated brief for '%s' in %s ms",
                 prediction_id,
@@ -361,7 +371,10 @@ class AdvisorBriefService:
         prompt_tokens = getattr(usage, "prompt_tokens", None)
         completion_tokens = getattr(usage, "completion_tokens", None)
 
-        draft = parse_brief_payload(getattr(response, "content", None))
+        draft = (
+            None if getattr(response, "finish_reason", None) == "length"
+            else parse_brief_payload(getattr(response, "content", None))
+        )
         if draft is None:
             result = self.make_fallback(
                 prediction_id, "llm_response_not_parseable", context=context
@@ -463,6 +476,8 @@ class AdvisorBriefService:
         """Rule-based brief when no LLM is configured."""
         if context.get("status") == PREDICTION_INSUFFICIENT_DATA:
             return self.make_insufficient_data(prediction_id, context)
+        if context.get("status") == PREDICTION_MANUAL_REVIEW:
+            return self.make_manual_review(prediction_id, context)
         result = self.make_fallback(prediction_id, "llm_not_configured", context=context)
         result.llm_attempted = True
         return self.mark_provisional(result, context)
@@ -476,6 +491,20 @@ class AdvisorBriefService:
         result.draft.summary = INSUFFICIENT_DATA_NOTE
         result.draft.support_template_ids = ["support_advisor_followup"]
         return result
+
+    def make_manual_review(
+        self, prediction_id: int | str, context: dict[str, Any]
+    ) -> BriefGenerationResult:
+        """Uncertain predictions only receive a fixed verification notice."""
+        result = self.make_fallback(prediction_id, PREDICTION_MANUAL_REVIEW)
+        assert result.draft is not None
+        result.draft.summary = MANUAL_REVIEW_NOTE
+        result.draft.support_template_ids = []
+        result.draft.limitations = [
+            "Không tạo được brief bằng LLM (lý do: manual_review).",
+            "Chưa đủ cơ sở để đưa ra kết luận hoặc đề xuất can thiệp tự động.",
+        ]
+        return self.mark_provisional(result, context)
 
     @staticmethod
     def mark_provisional(

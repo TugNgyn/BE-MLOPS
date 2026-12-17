@@ -22,9 +22,11 @@ from sqlalchemy import (
     SMALLINT,
     CheckConstraint,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP
@@ -343,6 +345,44 @@ class ChatMessage(Base):
     )
 
 
+class SupportCase(Base):
+    __tablename__ = 'support_cases'
+    __table_args__ = (
+        CheckConstraint("status IN ('not_contacted','contacted','following_up','closed')", name='ck_support_case_status'),
+    )
+    code_module: Mapped[str] = mapped_column(String(8), primary_key=True)
+    code_presentation: Mapped[str] = mapped_column(String(8), primary_key=True)
+    student_key: Mapped[str] = mapped_column(String(16), primary_key=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    actions: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    version: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    updated_by: Mapped[int] = mapped_column(BIGINT, ForeignKey('users.user_id'), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+
+class SupportEntry(Base):
+    __tablename__ = 'support_entries'
+    __table_args__ = (
+        ForeignKeyConstraint(['code_module', 'code_presentation', 'student_key'],
+                             ['support_cases.code_module', 'support_cases.code_presentation', 'support_cases.student_key']),
+        UniqueConstraint('code_module', 'code_presentation', 'student_key', 'version', name='uq_support_entry_version'),
+        CheckConstraint("status IN ('not_contacted','contacted','following_up','closed')", name='ck_support_entry_status'),
+        Index('ix_support_entries_profile', 'code_module', 'code_presentation', 'student_key', 'created_at'),
+    )
+    entry_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    code_module: Mapped[str] = mapped_column(String(8), nullable=False)
+    code_presentation: Mapped[str] = mapped_column(String(8), nullable=False)
+    student_key: Mapped[str] = mapped_column(String(16), nullable=False)
+    version: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    previous_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    actions: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    note: Mapped[str] = mapped_column(Text, nullable=False)
+    actor_id: Mapped[int] = mapped_column(BIGINT, ForeignKey('users.user_id'), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 BACKEND_OWNED_ENTITIES = (
     User,
     Brief,
@@ -351,6 +391,8 @@ BACKEND_OWNED_ENTITIES = (
     AuditLog,
     ChatSession,
     ChatMessage,
+    SupportCase,
+    SupportEntry,
 )
 
 __all__ = [
@@ -364,6 +406,8 @@ __all__ = [
     "PREDICTION_STATUSES",
     "REVIEW_REASONS",
     "SIGNAL_DIRECTIONS",
+    "SupportCase",
+    "SupportEntry",
     "USER_ROLES",
     "AuditLog",
     "Base",

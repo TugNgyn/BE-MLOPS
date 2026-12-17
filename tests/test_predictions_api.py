@@ -343,7 +343,7 @@ class PredictionActivityEndpointTests(unittest.TestCase):
         body = self._activity()
         self.assertEqual(
             set(body),
-            {"cutoff_day", "weeks", "submissions", "activity_breakdown"},
+            {"cutoff_day", "daily", "weeks", "submissions", "activity_breakdown"},
         )
         self.assertEqual(body["cutoff_day"], 27)
         self.assertEqual(len(body["weeks"]), 5)

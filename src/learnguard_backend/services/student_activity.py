@@ -478,6 +478,10 @@ def build_student_activity(
             "class_median_avg_score": median(class_averages) if class_size >= 10 and class_averages else None,
             "submitted": len(submitted_rows), "due": len(eligible),
         },
+        "daily": [
+            {"day": day, "clicks": clicks_by_day.get(day, 0)}
+            for day in range(_PRE_START_MIN_DAY, cutoff + 1)
+        ],
         "weeks": weeks,
         "submissions": submission_rows,
         "activity_breakdown": breakdown,

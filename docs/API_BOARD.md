@@ -85,5 +85,5 @@ to the application role. Signals are read from `OULAD_DATA_DIR` (`studentInfo.cs
 `assessments.csv`, `studentAssessment.csv`) once per presentation and cached; there are no per-person queries.
 Without the dataset the board works from model flags and follow-ups only.
 The `CURRENT_PRESENTATION` environment variable selects the active serving term;
-its default is `2014J`. `GET /system/info` exposes it as `current_presentation`.
+its default is `2014B`. `GET /system/info` exposes it as `current_presentation`.
 

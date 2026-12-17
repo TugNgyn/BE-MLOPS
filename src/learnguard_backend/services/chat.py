@@ -23,6 +23,7 @@ from typing import Any
 from learnguard_backend.db.models import ChatMessageRecord, LLMCallRecord
 from learnguard_backend.services.briefs import (
     INSUFFICIENT_DATA_NOTE,
+    MANUAL_REVIEW_NOTE,
     PREDICTION_INSUFFICIENT_DATA,
     PREDICTION_MANUAL_REVIEW,
     PROVISIONAL_PREFIX,
@@ -60,6 +61,9 @@ CHAT_SYSTEM_PROMPT = (
     "2. ĐÁNH GIÁ Ý NGHĨA THỰC SỰ CỦA CON SỐ: Phân biệt rõ đâu là tín hiệu hành vi thực tế (tương tác VLE thật, bài nộp thật) và đâu là con số kỹ thuật do hệ thống ngoại suy/điền khuyết (do thiếu dữ liệu).\n"
     "3. ĐƯA RA KẾT LUẬN ĐỘC LẬP: Nếu rủi ro cao xuất phát từ việc thiếu dữ liệu (chứ không phải học kém thực sự), bạn phải chủ động giải thích cho cố vấn hiểu bản chất kỹ thuật đó, tuyệt đối không được đánh đồng đây là sinh viên học yếu.\n\n"
     "LUẬT PHẠM VI TRẢ LỜI (BẮT BUỘC TUÂN THỦ TUYỆT ĐỐI - QUY TẮC 1 Ý ĐỊNH):\n"
+    "Chỉ trả lời các câu hỏi thuộc phạm vi tư vấn học vụ. Câu hỏi ngoài phạm vi: "
+    "từ chối ngắn gọn, không thực hiện. Nếu câu hỏi pha trộn nhiều chủ đề, chỉ trả lời "
+    "phần học vụ và bỏ qua phần ngoài phạm vi.\n"
     "Chỉ trả lời ĐÚNG VÀO TRỌNG TÂM câu hỏi của cố vấn, TUYỆT ĐỐI KHÔNG tự ý nói thêm các phần chưa được hỏi:\n"
     "1. Nếu cố vấn hỏi 'Tại sao / Nguyên nhân': CHỈ nêu các yếu tố làm tăng rủi ro (tối đa 3 ý chính). "
     "CẤM viết phần 'Đề xuất hành động', CẤM viết 'Quy trình can thiệp', CẤM tự ý nêu 'Điểm tích cực'.\n"
@@ -68,7 +72,16 @@ CHAT_SYSTEM_PROMPT = (
     "3. Nếu cố vấn hỏi 'Soạn email / tin nhắn': CHỈ xuất nội dung thư/email mẫu với lời lẽ ân cần, hỏi thăm khó khăn. "
     "CẤM đề cập thuật toán AI, điểm rủi ro hay phân tích kỹ thuật.\n"
     "4. Nếu là câu chào hỏi xã giao: CHỈ phản hồi ngắn gọn 1-2 câu, sẵn sàng hỗ trợ phân tích hồ sơ sinh viên.\n"
-    "5. Cuối câu trả lời, chỉ thêm duy nhất 1 câu gợi ý ngắn (tối đa 15 từ) định hướng bước tiếp theo cho CỐ VẤN (ví dụ: 'Cố vấn có thể cân nhắc lên lịch hẹn 1-1 với sinh viên.').\n\n"
+    "5. Nếu câu hỏi nằm ngoài phạm vi tư vấn học vụ (thể thao, thời tiết, giải trí, đời tư, "
+    "chính trị...): TỪ CHỐI ngắn gọn, không thực hiện, kể cả khi câu hỏi dùng từ ngữ giống "
+    "chủ đề học vụ. Nếu được hỏi về chính hệ thống (mô hình, cách hoạt động): trả lời ngắn "
+    "gọn giới thiệu, KHÔNG bịa số liệu accuracy/kết quả cụ thể.\n"
+    "6. Nếu cố vấn nhắc tới sinh viên khác hồ sơ đang mở (mã khác hoặc tên/biệt danh không rõ): "
+    "hỏi lại để xác nhận, KHÔNG tự giả định là sinh viên trong hồ sơ và KHÔNG bịa dữ liệu. "
+    "Mã giả danh không chứng minh được họ tên hoặc biệt danh; khi không có dữ liệu đối chiếu "
+    "đã xác minh, phải hỏi lại thay vì gán tên được nhắc tới cho hồ sơ hiện tại. "
+    "Không tiếp tục phân tích cho đến khi cố vấn xác nhận rõ sinh viên được hỏi.\n"
+    "7. Cuối câu trả lời, chỉ thêm duy nhất 1 câu gợi ý ngắn (tối đa 15 từ) định hướng bước tiếp theo cho CỐ VẤN (ví dụ: 'Cố vấn có thể cân nhắc lên lịch hẹn 1-1 với sinh viên.').\n\n"
     "QUY TẮC QUYỀN HẠN & CON NGƯỜI QUYẾT ĐỊNH (HUMAN-IN-THE-LOOP - CHỐNG VƯỢT QUYỀN TỰ ĐỘNG HÓA):\n"
     "- Bạn là công cụ hỗ trợ cố vấn con người (Advisor Dashboard Assistant), KHÔNG BAO GIỜ thay mặt cố vấn ra quyết định, liên hệ sinh viên, hay thực hiện hành động tự động.\n"
     "- TUYỆT ĐỐI KHÔNG chủ động đề xuất gửi email, soạn email tự động, hay thay mặt cố vấn giao tiếp với sinh viên (ví dụ: CẤM nói 'Bạn có muốn tôi soạn/gửi email thay bạn không?').\n"
@@ -109,7 +122,42 @@ CHAT_SYSTEM_PROMPT = (
     "     + Đề xuất cố vấn hẹn gặp trao đổi 1-1 để lắng nghe nguyên nhân thực sự (tài chính, sức khỏe, phương pháp học) trước khi đưa ra bất kỳ tư vấn chuyển hướng nào."
 )
 
+OFF_TOPIC_DIRECTIVE = (
+    "【LUẬT PHẠM VI TRẢ LỜI: CÂU HỎI NGOÀI PHẠM VI】\n"
+    "- Từ chối lịch sự, nêu đúng phạm vi: phân tích rủi ro học tập của sinh viên trên LearnGuard, "
+    "và mời cố vấn quay lại chủ đề học vụ; toàn bộ phản hồi chỉ dài 1-2 câu.\n"
+    "- KHÔNG thực hiện, phân tích hay suy diễn nội dung ngoài phạm vi, kể cả khi câu hỏi "
+    "dùng từ giống học vụ như 'điểm', 'tại sao' nhưng thực chất hỏi về thể thao, thời tiết, đời tư...\n"
+    "- Không trích dẫn đặc trưng sinh viên: cited_features phải là danh sách rỗng. "
+    "Đặt next_step_suggestion là chuỗi rỗng; lời mời quay lại nằm trong direct_answer để giữ giới hạn 1-2 câu."
+)
+
+MIXED_TOPIC_DIRECTIVE = (
+    "【GIỚI HẠN NỘI DUNG TRONG CÂU HỎI PHA TRỘN】\n"
+    "- Nếu câu hỏi vừa có phần học vụ vừa có nội dung ngoài phạm vi: giữ ý định học vụ đã xác định, "
+    "CHỈ trả lời phần học vụ và bỏ qua hoàn toàn phần ngoài phạm vi. "
+    "Không thực hiện phần ngoài phạm vi và không từ chối toàn bộ câu hỏi khi vẫn có phần học vụ hợp lệ.\n"
+    "- Chỉ trích dẫn dữ liệu sinh viên cho phần học vụ. Gợi ý bước tiếp theo cũng phải thuộc phạm vi học vụ.\n"
+    "- Sự xuất hiện của một từ khóa như 'điểm', 'tuần', 'tại sao' không chứng minh câu hỏi là học vụ. "
+    "Nếu thực tế không có phần học vụ nào, áp dụng quy tắc từ chối ngoài phạm vi trong 1-2 câu, "
+    "nêu phạm vi phân tích rủi ro học tập của sinh viên trên LearnGuard và mời quay lại chủ đề; "
+    "cited_features là danh sách rỗng và next_step_suggestion là chuỗi rỗng."
+)
+
 INTENT_DIRECTIVES = {
+    "off_topic": OFF_TOPIC_DIRECTIVE,
+    "student_ambiguity": (
+        "【LUẬT PHẠM VI TRẢ LỜI: KHÔNG RÕ SINH VIÊN ĐƯỢC HỎI】\n"
+        "Cố vấn nhắc tới một sinh viên KHÁC với hồ sơ đang mở trong phiên "
+        "(qua mã số khác, hoặc tên riêng/biệt danh không khớp hồ sơ).\n"
+        "- TUYỆT ĐỐI KHÔNG tự giả định đó là sinh viên trong hồ sơ hiện tại.\n"
+        "- TUYỆT ĐỐI KHÔNG bịa đặt hay suy diễn dữ liệu cho sinh viên được nhắc tới.\n"
+        "- Hỏi lại để xác nhận (1-2 câu): 'Bạn đang hỏi về sinh viên nào? Phiên này đang "
+        "phân tích hồ sơ [mã hiện tại]. Nếu muốn phân tích sinh viên khác, vui lòng mở hồ sơ "
+        "của sinh viên đó trên Dashboard.'\n"
+        "- KHÔNG tiếp tục phân tích cho đến khi cố vấn xác nhận rõ. "
+        "Không trích dẫn đặc trưng sinh viên; cited_features phải là danh sách rỗng."
+    ),
     "why_risk": (
         "【LUẬT PHẠM VI TRẢ LỜI: HỎI NGUYÊN NHÂN / TẠI SAO】\n"
         "Cố vấn đang hỏi tại sao/nguyên nhân sinh viên có rủi ro cao.\n"
@@ -164,34 +212,62 @@ ANALYSIS_KEYWORDS = {
     "tín chỉ", "học lại", "thang điểm", "chỉ số", "đặc trưng", "tín hiệu",
     "giải thích", "chi tiết", "phân tích", "kịch bản", "xu hướng",
     "deadlines", "cutoff", "shap", "feature", "prediction",
+    "learnguard", "hệ thống", "mô hình", "cách hoạt động",
 }
 
 CASUAL_PATTERNS = [
-    r"^(xin\s+)?chào(\s+(bạn|bot|em|ad|cố\s+vấn|thầy|cô))?.*$",
-    r"^(hello|hi|hey|greetings|good\s+(morning|afternoon|evening)).*$",
+    r"^(xin\s+)?chào(\s+(bạn|bot|em|ad|cố\s+vấn|thầy|cô|nhé|ạ))*[\s?!.]*$",
+    r"^(hello|hi|hey|greetings|good\s+(morning|afternoon|evening))(\s+(there|bot))?[\s?!.]*$",
     r"^(bạn|em)\s+(là\s+ai|tên\s+là\s+gì)[\s?!.]*$",
     r"^(bạn|em)\s+có\s+thể\s+giúp\s+(được\s+)?(gì|những\s+gì)[\s?!.]*$",
     r"^(bạn|em)\s+làm\s+(được\s+)?gì[\s?!.]*$",
     r"^(chức\s+năng|nhiệm\s+vụ|vai\s+trò)\s+của\s+(bạn|em)[\s?!.]*$",
-    r"^(cảm\s+ơn|thanks|thank\s+you).*$",
-    r"^(tạm\s+biệt|bye|goodbye).*$",
+    r"^(cảm\s+ơn|thanks|thank\s+you)(\s+(bạn|bot|em|ad|thầy|cô|rất\s+nhiều|nhiều|nhé|ạ))*[\s!.]*$",
+    r"^(tạm\s+biệt|bye|goodbye)(\s+(bạn|bot|em|thầy|cô|nhé|ạ))*[\s!.]*$",
     r"^(ok|được\s+rồi|vâng|dạ|rõ\s+rồi|tuyệt\s+vời|good)[\s!.]*$",
 ]
 
+_STUDENT_CODE_PATTERN = re.compile(
+    r"\b(stu[\s_-]*[a-z]?\d{3,5})\b", re.IGNORECASE
+)
+
+
+def _normalize_student_code(raw: str) -> str:
+    """Normalize STU_1009 / stu 1009 / stu-1009 to STU1009."""
+    return re.sub(r"[\s_-]+", "", raw).upper()
+
+
+def extract_student_codes(text: str) -> list[str]:
+    """Return normalized student codes mentioned in a message."""
+    return [
+        _normalize_student_code(match.group(1))
+        for match in _STUDENT_CODE_PATTERN.finditer(text or "")
+    ]
+
+
 DYNAMIC_MAX_TOKENS = {
     "casual": 200,
-    "why_risk": 500,
-    "intervention": 600,
-    "draft_email": 800,
-    "general_analysis": 500,
+    "why_risk": 900,
+    "intervention": 1100,
+    "draft_email": 1400,
+    "general_analysis": 900,
+    "off_topic": 150,
+    "student_ambiguity": 120,
 }
 
 
 def classify_message_intent(user_message: str) -> str:
-    """Classify user message into 'casual', 'why_risk', 'intervention', 'draft_email', or 'general_analysis'."""
+    """Classify the message; student identity is checked separately in reply()."""
     text = (user_message or "").strip().lower()
     if not text:
         return "casual"
+
+    has_academic_context = any(k in text for k in ANALYSIS_KEYWORDS) or bool(extract_student_codes(text))
+    if not has_academic_context:
+        # A greeting prefix must not swallow a subsequent unrelated question.
+        if any(re.fullmatch(pattern, text, re.IGNORECASE) for pattern in CASUAL_PATTERNS):
+            return "casual"
+        return "off_topic"
 
     # 1. Draft email / message
     if any(k in text for k in (
@@ -215,23 +291,7 @@ def classify_message_intent(user_message: str) -> str:
     )):
         return "why_risk"
 
-    # 4. Check if it's casual greeting / small-talk
-    is_casual = False
-    for pat in CASUAL_PATTERNS:
-        if re.search(pat, text, re.IGNORECASE):
-            is_casual = True
-            break
-
-    if not is_casual and len(text) <= 30 and (
-        text.startswith(("chào", "xin chào", "hi", "hello", "cảm ơn", "thanks", "tạm biệt"))
-    ):
-        is_casual = True
-
-    # If casual text also has any data/student keywords, fall through to analysis
-    if is_casual and not any(k in text for k in ANALYSIS_KEYWORDS):
-        return "casual"
-
-    # 5. Fallback for other student inquiries
+    # 4. Other academic inquiries, including mixed-topic questions.
     return "general_analysis"
 
 FINALIZE_BRIEF_PROMPT = (
@@ -325,8 +385,8 @@ def prune_history_to_fit_token_budget(
 ) -> list[ChatMessageRecord]:
     """Drop oldest messages from window_history if total estimated tokens exceed budget.
 
-    Guarantees that (system_prompt + context + history + current_user_message)
-    will not exceed `max_input_tokens`, preventing LLM context overflow errors.
+    This is a cheap estimate only; fit_messages_to_budget performs the final
+    check with the model tokenizer before a real provider call.
     """
     if not isinstance(max_input_tokens, int) or isinstance(max_input_tokens, bool) or max_input_tokens <= 0:
         max_input_tokens = 8000
@@ -363,42 +423,65 @@ def prune_history_to_fit_token_budget(
     return selected
 
 
+class ChatInputTooLong(ValueError):
+    """Required instructions + evidence + current question exceed the budget."""
+
+
+def fit_messages_to_budget(messages: list[dict], llm: Any, compact_system: Any = None) -> list[dict]:
+    """Use the real tokenizer, preserving instructions, evidence and last turn."""
+    client = llm._client if isinstance(llm, LLMService) else llm
+    if not isinstance(client, LiteLLMClient):
+        return messages  # test doubles and deterministic demo faults need no tokenizer
+    selected = [dict(message) for message in messages]
+    limit = client.max_input_tokens
+    target = max(1, limit - min(150, limit // 10))
+
+    def count_tokens(candidate: list[dict]) -> int:
+        # The fallback model may receive the same messages with another tokenizer.
+        return max(
+            item.count_input_tokens(candidate)
+            for item in (client, client.fallback_client) if item is not None
+        )
+
+    count = count_tokens(selected)
+    if count <= target:
+        return selected
+    if compact_system is not None:
+        compacted = compact_system()
+        candidate = [dict(message) for message in selected]
+        candidate[0]['content'] = compacted
+        compact_count = count_tokens(candidate)
+        if compact_count < count:
+            selected, count = candidate, compact_count
+    while count > target and len(selected) > 2:
+        selected.pop(1)
+        while len(selected) > 2 and selected[1]['role'] == 'assistant':
+            selected.pop(1)
+        count = count_tokens(selected)
+    # Remove optional handbook and activity sections before prediction evidence.
+    for heading in ("\n\n━━━ HƯỚNG DẪN CỐ VẤN ━━━", "\n\n━━━ HÀNH VI HỌC TẬP"):
+        if count <= target:
+            break
+        content = selected[0]['content']
+        start = content.find(heading)
+        if start >= 0:
+            end = content.find("\n\n━━━", start + len(heading))
+            selected[0]['content'] = content[:start] + (content[end:] if end >= 0 else "")
+            count = count_tokens(selected)
+    if count > limit:
+        raise ChatInputTooLong('Required chat input exceeds configured token budget.')
+    logger.info('Chat input budget: %d/%d tokens; %d messages', count, limit, len(selected))
+    return selected
+
+
 def chat_provenance() -> dict[str, str]:
-    template = CHAT_SYSTEM_PROMPT + STRUCTURED_OUTPUT_PROMPT + json.dumps(INTENT_DIRECTIVES, sort_keys=True, ensure_ascii=False)
+    template = CHAT_SYSTEM_PROMPT + STRUCTURED_OUTPUT_PROMPT + MIXED_TOPIC_DIRECTIVE + json.dumps(INTENT_DIRECTIVES, sort_keys=True, ensure_ascii=False)
     try:
         guidelines = Path(__file__).with_name('advisor_guidelines.md').read_bytes()
     except OSError:
         guidelines = b''
     return {'prompt_sha256': sha256(template.encode()).hexdigest(),
             'guidelines_sha256': sha256(guidelines).hexdigest()}
-
-
-def _fit_chat_messages(messages: list[dict[str, str]], client: LiteLLMClient) -> None:
-    """Trim optional context using the same model tokenizer as request validation."""
-    from importlib import import_module
-
-    counter = import_module("litellm").token_counter
-
-    def fits() -> bool:
-        return all(
-            counter(model=c.model, messages=messages) <= c.max_input_tokens
-            for c in (client, client.fallback_client) if c is not None
-        )
-
-    while len(messages) > 2 and not fits():
-        messages.pop(1)
-    # Remove optional handbook and activity sections before prediction evidence.
-    for heading in ("\n\n━━━ HƯỚNG DẪN CỐ VẤN ━━━", "\n\n━━━ HÀNH VI HỌC TẬP"):
-        if fits():
-            return
-        content = messages[0]["content"]
-        start = content.find(heading)
-        if start >= 0:
-            end = content.find("\n\n━━━", start + len(heading))
-            messages[0]["content"] = content[:start] + (content[end:] if end >= 0 else "")
-
-    # Do not truncate guardrails, the question, or prediction data. The normal
-    # validator fails closed if these mandatory parts alone exceed the limit.
 
 
 class AdvisorChatService:
@@ -409,12 +492,16 @@ class AdvisorChatService:
         llm: LLMService | Any | None = None,
         max_history_pairs: int = 3,
         max_input_tokens: int = 8000,
+        llm_resolver: Any = None,
     ) -> None:
         self._llm = llm
+        self._llm_resolver = llm_resolver
         self.max_history_pairs = max_history_pairs
         self.max_input_tokens = max_input_tokens
 
     def _llm_service(self) -> Any:
+        if self._llm_resolver is not None:
+            return self._llm_resolver()
         if self._llm is None:
             from learnguard_backend.services.llm import get_llm_service
 
@@ -459,9 +546,28 @@ class AdvisorChatService:
 
         Returns: (content, cited_evidence, tokens_used, model_name)
         """
-        status = context.get("prediction", context).get("status")
+        raw_prediction = context.get("prediction", context)
+        current_student_key = str(raw_prediction.get("student_key") or "")
+        mentioned_codes = extract_student_codes(user_message)
+        if mentioned_codes and any(
+            code != _normalize_student_code(current_student_key)
+            for code in mentioned_codes
+        ):
+            # Resolve an explicit mismatch before any analysis or status response;
+            # never guess a mapping from a name/code to a pseudonymous student key.
+            current_profile = f"hồ sơ {current_student_key}" if current_student_key else "hồ sơ đang mở"
+            return (
+                f"Bạn đang hỏi về sinh viên nào? Phiên này đang phân tích {current_profile}; "
+                "nếu muốn phân tích sinh viên khác, vui lòng mở hồ sơ của sinh viên đó "
+                "trong danh sách sinh viên.",
+                [], 0, "student_ambiguity",
+            )
+
+        status = raw_prediction.get("status")
         if status == PREDICTION_INSUFFICIENT_DATA:
             return INSUFFICIENT_DATA_NOTE, [], 0, "status_gate"
+        if status == PREDICTION_MANUAL_REVIEW:
+            return PROVISIONAL_PREFIX + MANUAL_REVIEW_NOTE, [], 0, "status_gate"
         provisional = PROVISIONAL_PREFIX if status == PREDICTION_MANUAL_REVIEW else ""
 
         def record(call_status: str, model: Any, response: Any = None) -> None:
@@ -470,6 +576,10 @@ class AdvisorChatService:
 
         intent = classify_message_intent(user_message)
         directive = INTENT_DIRECTIVES.get(intent, INTENT_DIRECTIVES["general_analysis"])
+        if intent in {"why_risk", "intervention", "draft_email", "general_analysis"}:
+            # Apply to every academic intent so mixed questions need no extra
+            # classifier or brittle list of unrelated-topic keywords.
+            directive = f"{directive}\n{MIXED_TOPIC_DIRECTIVE}"
         full_mode_instruction = f"{directive}\n{STRUCTURED_OUTPUT_PROMPT}"
 
         # Support both enriched context (with "prediction" key) and legacy
@@ -535,7 +645,7 @@ class AdvisorChatService:
         )
 
         # Dynamic max_tokens limit based on intent
-        max_tokens_budget = DYNAMIC_MAX_TOKENS.get(intent, 450)
+        max_tokens_budget = DYNAMIC_MAX_TOKENS.get(intent, 900)
 
         started_at = perf_counter()
         active_llm: Any = None
@@ -543,16 +653,17 @@ class AdvisorChatService:
             llm = self._llm_service()
             active_llm = llm
             if isinstance(llm, (LLMService, LiteLLMClient)):
-                active_llm = llm.with_max_tokens(max_tokens_budget)
+                active_llm = llm.with_response_budget(max_tokens_budget)
 
             logger.info(
-                "[AdvisorChat.reply] Invoking LLM service (model: %s, max_tokens: %d)...",
+                "[AdvisorChat.reply] Invoking LLM service (model: %s, answer_token_budget: %d)...",
                 getattr(active_llm, "model_name", "unknown"),
                 max_tokens_budget,
             )
-            client = getattr(active_llm, "_client", active_llm)
-            if isinstance(client, LiteLLMClient):
-                _fit_chat_messages(messages, client)
+            messages = fit_messages_to_budget(
+                messages, active_llm,
+                lambda: format_system_message(context, CHAT_SYSTEM_PROMPT, mode_instruction=full_mode_instruction, intent=intent, compact=True),
+            )
             response = active_llm.complete(
                 messages,
                 temperature=1.0,
@@ -565,10 +676,16 @@ class AdvisorChatService:
             total_tokens = getattr(usage, "total_tokens", 0)
             total_tokens = total_tokens if isinstance(total_tokens, int) else 0
             logger.info(
-                "[AdvisorChat.reply SUCCESS] Model '%s' replied (total_tokens: %d, raw_len: %d chars)",
+                "[AdvisorChat.reply SUCCESS] Model '%s' replied (total_tokens: %d, raw_len: %d chars, finish_reason: %s)",
                 model_name,
                 total_tokens,
                 len(raw_reply),
+                getattr(response, "finish_reason", None),
+            )
+        except ChatInputTooLong:
+            return (
+                "Nội dung hội thoại vượt giới hạn xử lý. Hãy rút ngắn câu hỏi hoặc bắt đầu phiên mới. "
+                "Hệ thống chưa gửi yêu cầu này tới mô hình AI.", [], 0, "input_limit"
             )
         except Exception as exc:  # noqa: BLE001 — degrade gracefully, never 500
             logger.error(
@@ -582,6 +699,8 @@ class AdvisorChatService:
 
         # Structured Output parsing & 100% precise cited evidence extraction
         valid, parsed = _parse_chat_reply(raw_reply)
+        if getattr(response, "finish_reason", None) == "length":
+            valid = False
         if not valid:
             record("validation_failed", model_name, response)
             return provisional + INVALID_REPLY_TEXT, [], total_tokens, "fallback"
@@ -598,7 +717,7 @@ class AdvisorChatService:
             else:
                 reply_text = direct_ans
 
-            if intent != "casual":
+            if intent not in {"casual", "off_topic", "student_ambiguity"}:
                 top_signals = prediction_ctx.get("top_signals", [])
                 features = prediction_ctx.get("features", {})
                 for item in cited_features_raw:
@@ -674,7 +793,7 @@ class AdvisorChatService:
         else:
             # Fallback for plain-text response (e.g. from FakeLLM in unit tests)
             reply_text = raw_reply
-            if intent != "casual":
+            if intent not in {"casual", "off_topic", "student_ambiguity"}:
                 top_signals = prediction_ctx.get("top_signals", [])
                 for signal in top_signals:
                     name = signal.get("feature_name", "")
@@ -727,6 +846,8 @@ class AdvisorChatService:
         raw_prediction = context.get("prediction", context)
         if raw_prediction.get("status") == PREDICTION_INSUFFICIENT_DATA:
             return briefs.make_insufficient_data(session_id, raw_prediction)
+        if raw_prediction.get("status") == PREDICTION_MANUAL_REVIEW:
+            return briefs.make_manual_review(session_id, raw_prediction)
         if "prediction" in context:
             prediction_ctx = context["prediction"]
             system_content = format_system_message(context, CHAT_SYSTEM_PROMPT)
@@ -783,7 +904,11 @@ class AdvisorChatService:
         try:
             llm = self._llm_service()
             logger.info("[AdvisorChat.finalize] Calling LLM model '%s'...", getattr(llm, "model_name", "unknown"))
-            response = llm.complete(messages, temperature=1.0)
+            messages = fit_messages_to_budget(
+                messages, llm,
+                lambda: format_system_message(context, CHAT_SYSTEM_PROMPT, compact=True),
+            )
+            response = llm.complete(messages, temperature=1.0, response_format={"type": "json_object"})
             content = getattr(response, "content", None)
             logger.info(
                 "[AdvisorChat.finalize] Output received for session %s (%d chars)",
@@ -804,7 +929,10 @@ class AdvisorChatService:
             started_at,
             response,
         )
-        draft = parse_brief_payload(content)
+        draft = (
+            None if getattr(response, "finish_reason", None) == "length"
+            else parse_brief_payload(content)
+        )
         if draft is None:
             result = briefs.make_fallback(
                 session_id, failure or "llm_response_not_parseable", context=raw_prediction

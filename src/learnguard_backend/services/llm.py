@@ -80,11 +80,12 @@ class LiteLLMClient:
         *,
         api_key: str | None = None,
         api_base: str | None = None,
-        reasoning_effort: str | None = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
         max_input_tokens: int = 8000,
         max_output_tokens: int = 1000,
+        reasoning_effort: str | None = None,
+        reasoning_token_reserve: int = 0,
         fallback_model: str | None = None,
         fallback_api_key: str | None = None,
         fallback_api_base: str | None = None,
@@ -129,14 +130,26 @@ class LiteLLMClient:
                 "LLM max_output_tokens must be a positive integer."
             )
 
+        if reasoning_effort is not None and reasoning_effort not in {
+            "none", "minimal", "low", "medium", "high", "xhigh", "max"
+        }:
+            raise LLMConfigurationError("Unsupported LLM reasoning effort.")
+        if (
+            isinstance(reasoning_token_reserve, bool)
+            or not isinstance(reasoning_token_reserve, int)
+            or reasoning_token_reserve < 0
+        ):
+            raise LLMConfigurationError("LLM reasoning token reserve must be a non-negative integer.")
+
         self.model = model.strip()
         self.api_key = api_key
         self.api_base = api_base
-        self.reasoning_effort = reasoning_effort
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.max_input_tokens = max_input_tokens
         self.max_output_tokens = max_output_tokens
+        self.reasoning_effort = reasoning_effort
+        self.reasoning_token_reserve = reasoning_token_reserve
         resolved_fallback_api_key = fallback_api_key or api_key
         self.fallback_client = (
             LiteLLMClient(
@@ -158,11 +171,12 @@ class LiteLLMClient:
             settings.llm_model,
             api_key=settings.llm_api_key,
             api_base=settings.llm_api_base,
-            reasoning_effort=settings.llm_reasoning_effort,
             timeout_seconds=settings.llm_timeout_seconds,
             max_retries=settings.llm_max_retries,
             max_input_tokens=settings.llm_max_input_tokens,
             max_output_tokens=settings.llm_max_output_tokens,
+            reasoning_effort=settings.llm_reasoning_effort,
+            reasoning_token_reserve=settings.llm_reasoning_token_reserve,
             fallback_model=settings.llm_fallback_model,
             fallback_api_key=settings.llm_fallback_api_key,
             fallback_api_base=settings.llm_fallback_api_base,
@@ -175,16 +189,24 @@ class LiteLLMClient:
             self.model,
             api_key=self.api_key,
             api_base=self.api_base,
-            reasoning_effort=self.reasoning_effort,
             timeout_seconds=self.timeout_seconds,
             max_retries=self.max_retries,
             max_input_tokens=self.max_input_tokens,
             max_output_tokens=max_output_tokens,
+            reasoning_effort=self.reasoning_effort,
+            reasoning_token_reserve=self.reasoning_token_reserve,
             fallback_model=self.fallback_client.model if self.fallback_client else None,
             fallback_api_key=self.fallback_client.api_key if self.fallback_client else None,
             fallback_api_base=self.fallback_client.api_base if self.fallback_client else None,
             fallback_timeout_seconds=self.fallback_client.timeout_seconds if self.fallback_client else 120.0,
         )
+
+    def with_response_budget(self, response_tokens: int) -> "LiteLLMClient":
+        """Allow reasoning before the visible answer without exceeding the configured cap."""
+        if isinstance(response_tokens, bool) or not isinstance(response_tokens, int) or response_tokens <= 0:
+            raise LLMConfigurationError("Response token budget must be a positive integer.")
+        budget = min(self.max_output_tokens, response_tokens + self.reasoning_token_reserve)
+        return self.with_max_tokens(budget)
 
     @classmethod
     def from_environment(cls) -> "LiteLLMClient":
@@ -361,22 +383,23 @@ class LiteLLMClient:
             names = ", ".join(sorted(reserved))
             raise ValueError(f"Request options cannot override: {names}.")
 
-    def _validate_input_tokens(
-        self,
-        litellm: Any,
-        messages: Sequence[Mapping[str, Any]],
-    ) -> None:
+    def count_input_tokens(self, messages: Sequence[Mapping[str, Any]]) -> int:
+        """Count with the same tokenizer used by the final request guard."""
+        litellm = import_module("litellm")
         try:
-            token_count = litellm.token_counter(model=self.model, messages=messages)
+            count = litellm.token_counter(model=self.model, messages=messages)
         except Exception as exc:
             raise LLMConfigurationError(
                 f"Unable to count input tokens for model '{self.model}'."
             ) from exc
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise LLMResponseError(f"LiteLLM returned an invalid token count for model '{self.model}'.")
+        return count
 
-        if isinstance(token_count, bool) or not isinstance(token_count, int):
-            raise LLMResponseError(
-                f"LiteLLM returned an invalid token count for model '{self.model}'."
-            )
+    def _validate_input_tokens(
+        self, litellm: Any, messages: Sequence[Mapping[str, Any]],
+    ) -> None:
+        token_count = self.count_input_tokens(messages)
         if token_count > self.max_input_tokens:
             raise ValueError(
                 f"Input contains {token_count} tokens; the limit is "
@@ -447,6 +470,9 @@ class LLMService:
     def with_max_tokens(self, max_tokens: int) -> "LLMService":
         """Return a copy of LLMService with a specific max_output_tokens limit."""
         return LLMService(self._client.with_max_tokens(max_tokens))
+
+    def with_response_budget(self, response_tokens: int) -> "LLMService":
+        return LLMService(self._client.with_response_budget(response_tokens))
 
     async def acomplete(
         self,

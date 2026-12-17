@@ -39,7 +39,7 @@ EVALUATION = {
 
 class MonitoringTests(unittest.TestCase):
     def test_system_info_exposes_current_presentation(self) -> None:
-        self.assertEqual(self._get("/system/info").json()["current_presentation"], "2014J")
+        self.assertEqual(self._get("/system/info").json()["current_presentation"], "2014B")
         self.assertEqual(
             self._get("/system/info", current_presentation="2014B").json()["current_presentation"],
             "2014B",

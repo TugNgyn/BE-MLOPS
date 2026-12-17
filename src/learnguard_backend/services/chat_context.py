@@ -326,6 +326,8 @@ _SECTION_HEADINGS: list[tuple[str, str]] = [
 INTENT_TO_SECTIONS: dict[str, list[str]] = {
     "why_risk":          [],  # Data-only answer, no guidelines needed
     "casual":            [],  # Greeting/small-talk, no guidelines needed
+    "off_topic":         [],  # Scope refusal needs no student evidence
+    "student_ambiguity": [],  # Identity clarification needs no student evidence
     "intervention":      ["risk_classification", "escalation", "crisis"],
     "draft_email":       ["communication"],
     "general_analysis":  ["metrics_explanation", "important_notes"],
@@ -675,6 +677,15 @@ def prune_context_for_intent(context: dict[str, Any], intent: str = "general_ana
     """
     pruned = dict(context)
 
+    if intent in {"off_topic", "student_ambiguity"}:
+        prediction = context.get("prediction", context)
+        identity = {key: prediction[key] for key in ("student_key", "status") if key in prediction}
+        if "prediction" in context:
+            pruned.update(prediction=identity, activity=None, guidelines=None,
+                          activity_available=False, guidelines_available=False)
+            return pruned
+        return identity
+
     # 1. Prediction data pruning
     pred = dict(pruned.get("prediction", pruned))
     if pred and isinstance(pred, dict):
@@ -727,6 +738,7 @@ def format_system_message(
     system_prompt: str,
     mode_instruction: str = "",
     intent: str = "general_analysis",
+    compact: bool = False,
 ) -> str:
     """Assemble the final system message from the enriched context.
 
@@ -741,8 +753,27 @@ def format_system_message(
     # Section 1: Prediction data with Semantic Layer (always present)
     pred_data = pruned_context.get("prediction", pruned_context)
     pred_with_semantics = apply_semantic_layer(pred_data)
+    if compact:
+        # Keep every raw value, technical feature key and status. Only remove
+        # duplicated prose descriptions, never system/guardrail instructions.
+        pred_with_semantics = dict(pred_with_semantics)
+        key = "thong_ke_hoc_tap_chi_tiet (features_tieng_viet)"
+        if isinstance(pred_with_semantics.get(key), dict):
+            pred_with_semantics[key] = {
+                name: {k: v for k, v in value.items() if k != "mo_ta"}
+                if isinstance(value, dict) else value
+                for name, value in pred_with_semantics[key].items()
+            }
+        key = "tin_hieu_dong_gop_chinh (top_signals_tieng_viet)"
+        if isinstance(pred_with_semantics.get(key), list):
+            pred_with_semantics[key] = [
+                {k: v for k, v in value.items() if k != "mo_ta_bien"}
+                if isinstance(value, dict) else value
+                for value in pred_with_semantics[key]
+            ]
     prediction_json = json.dumps(
-        pred_with_semantics, ensure_ascii=False, default=str
+        pred_with_semantics, ensure_ascii=False, default=str,
+        separators=(",", ":") if compact else None,
     )
     parts.append(
         f"\n\n━━━ DỮ LIỆU DỰ ĐOÁN (JSON) ━━━\n{prediction_json}"
@@ -756,7 +787,7 @@ def format_system_message(
         parts.append(
             f"\n\n━━━ HÀNH VI HỌC TẬP (JSON) ━━━\n{activity_json}"
         )
-    elif intent != "casual":
+    elif intent not in {"casual", "off_topic", "student_ambiguity"}:
         parts.append(
             "\n\n━━━ HÀNH VI HỌC TẬP ━━━\n"
             "[Không có dữ liệu hoạt động chi tiết — OULAD_DATA_DIR chưa được cấu hình "

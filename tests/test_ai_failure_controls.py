@@ -412,16 +412,25 @@ class StatusGateTests(ApiTestCase):
         self.assertEqual(self.fake.calls, 0)
         self.assertEqual(self.rows(LLMCall), [])
 
-    def test_manual_review_is_marked_provisional(self) -> None:
+    def test_manual_review_skips_llm_for_brief_chat_and_finalize(self) -> None:
+        self.fake.error = AssertionError("LLM must not be called")
         body = self.generate("manual_review")
-        self.assertEqual(body["status"], STATUS_GENERATED)
+        self.assertEqual(body["status"], STATUS_FALLBACK_REVIEW)
         self.assertTrue(body["provisional"])
         self.assertTrue(body["summary"].startswith("[TẠM THỜI]"))
-        self.fake.content = "Trả lời."
+        self.assertIn("không tạo lời khuyên can thiệp", body["summary"])
+        self.assertEqual(body["reasons"], [])
+        self.assertEqual(body["support_suggestions"], [])
         session_id = self.chat_session("manual_review")
-        self.assertTrue(self.say(session_id).json()["content"].startswith("[TẠM THỜI]"))
-        self.fake.content = _brief_json([FEATURE])
-        self.assertTrue(self.finalize(session_id).json()["provisional"])
+        reply = self.say(session_id).json()
+        self.assertIn("không gọi LLM", reply["content"])
+        self.assertEqual(reply["tokens_used"], 0)
+        self.assertEqual(reply["cited_evidence"], [])
+        final = self.finalize(session_id).json()
+        self.assertTrue(final["provisional"])
+        self.assertEqual(final["status"], STATUS_FALLBACK_REVIEW)
+        self.assertEqual(final["support_suggestions"], [])
+        self.assertEqual((self.fake.calls, self.rows(LLMCall)), (0, []))
 
     def test_scored_is_not_provisional(self) -> None:
         self.assertFalse(self.generate()["provisional"])
@@ -617,9 +626,8 @@ class MergedWorkflowTests(ApiTestCase):
 
     def test_empty_chat_reply_logs_one_failed_call(self) -> None:
         self.fake.content = "  "
-        response = self.say(self.chat_session("manual_review"))
+        response = self.say(self.chat_session())
         self.assertIn("không hợp lệ", response.json()["content"])
-        self.assertTrue(response.json()["content"].startswith("[TẠM THỜI]"))
         self.assertEqual([c.status for c in self.rows(LLMCall)], ["validation_failed"])
         self.assertIn('learnguard_llm_calls_total{operation="chat",status="validation_failed"} 1', self.metrics())
 
@@ -627,9 +635,9 @@ class MergedWorkflowTests(ApiTestCase):
         with patch(
             "learnguard_backend.services.briefs.brief_prompt", side_effect=OSError("gone")
         ):
-            body = self.generate("manual_review")
+            body = self.generate()
         self.assertEqual(body["status"], STATUS_FALLBACK_REVIEW)
-        self.assertTrue(body["provisional"])
+        self.assertFalse(body["provisional"])
         self.assertTrue(any("advisor_guidelines_unavailable" in x for x in body["limitations"]))
         self.assertEqual((self.fake.calls, self.rows(LLMCall)), (0, []))
 

@@ -215,6 +215,8 @@ class LiteLLMClientTests(unittest.TestCase):
                 "LLM_MAX_RETRIES": "3",
                 "LLM_MAX_INPUT_TOKENS": "7000",
                 "LLM_MAX_OUTPUT_TOKENS": "900",
+                "LLM_REASONING_EFFORT": "low",
+                "LLM_REASONING_TOKEN_RESERVE": "200",
                 "LLM_FALLBACK_MODEL": "ollama/qwen2.5:3b",
                 "LLM_FALLBACK_API_BASE": "http://localhost:11434",
                 "LLM_FALLBACK_API_KEY": "ollama",
@@ -230,6 +232,8 @@ class LiteLLMClientTests(unittest.TestCase):
         self.assertEqual(settings.llm_max_retries, 3)
         self.assertEqual(settings.llm_max_input_tokens, 7000)
         self.assertEqual(settings.llm_max_output_tokens, 900)
+        self.assertEqual(settings.llm_reasoning_effort, "low")
+        self.assertEqual(settings.llm_reasoning_token_reserve, 200)
         self.assertEqual(settings.llm_fallback_model, "ollama/qwen2.5:3b")
         self.assertEqual(settings.llm_fallback_api_base, "http://localhost:11434")
         self.assertEqual(settings.llm_fallback_api_key, "ollama")

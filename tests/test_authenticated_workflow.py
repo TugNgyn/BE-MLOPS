@@ -31,7 +31,7 @@ class AuthenticatedWorkflowTests(unittest.TestCase):
         email = f'test-{uuid.uuid4().hex}@example.test'
         users.seed([UserRecord(None, email, 'Test advisor', 'advisor', bcrypt.using(rounds=4).hash('test-workflow-password'))], force=False)
         user = users.find_by_email(email)
-        record = SQLMLPredictionRepository(factory).list(status='scored', limit=1, offset=10).items[0]
+        record = SQLMLPredictionRepository(factory).list(status='scored', code_presentation='2014B', limit=1, offset=10).items[0]
         ref = {k: getattr(record, k) for k in ('code_module', 'code_presentation', 'student_key')}
         feature = json.loads(record.top_signals_json)[0]['feature_name']
         calls = []

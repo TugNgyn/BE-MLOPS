@@ -35,7 +35,7 @@ A chat session is resumed while active, and `finalize` closes it.
 | Unparseable or wrongly shaped response | `fallback_review` | invalid JSON reply or empty reply is discarded | `validation_failed` |
 | Reason without citation or citing an unsupplied feature | reason removed, limitation added, `fallback_review` | warning appended when no citation matches | `validation_failed` |
 | `insufficient_data` prediction | LLM not called, `fallback_review`, summary says why | LLM not called, says why | no row |
-| `manual_review` prediction | `provisional: true`, summary starts with `[TẠM THỜI]` | reply starts with `[TẠM THỜI]` | as the call went |
+| `manual_review` prediction | `fallback_review`, `provisional: true`; fixed verification notice, no intervention suggestions | `[TẠM THỜI]` fixed verification notice; finalize uses the same gate | no LLM call |
 | Prompt injection in free text | HTTP 400 `PROMPT_INJECTION_REFUSED`, audited | same | no row |
 
 A brief response needs a text `summary`; `reasons`, `evidence_features`,

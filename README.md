@@ -109,9 +109,19 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
-Trong `.env`, thay `LLM_API_KEY` bằng OpenRouter API key của bạn rồi lưu file. Settings tự đọc `.env` ở thư mục gốc backend; biến môi trường đã được đặt trong process sẽ được ưu tiên hơn giá trị trong file. `.env` được Git bỏ qua; không commit hoặc chia sẻ file này.
+Trong `.env`, thay `LLM_API_KEY` bằng FPT serverless API key của bạn rồi lưu file. Settings tự đọc `.env` ở thư mục gốc backend; biến môi trường đã được đặt trong process sẽ được ưu tiên hơn giá trị trong file. `.env` được Git bỏ qua; không commit hoặc chia sẻ file này.
 
-Mẫu `.env.example` dùng `openrouter/google/gemini-2.5-flash:free` và endpoint OpenRouter. Nếu model free này không còn khả dụng trên tài khoản, thay `LLM_MODEL` bằng slug `:free` đang được OpenRouter cung cấp. Các thiết lập khác gồm `LLM_TIMEOUT_SECONDS` mặc định `30`, `LLM_MAX_RETRIES` mặc định `2`, và có thể cấu hình qua `.env`.
+Mẫu `.env.example` dùng FPT với model `GLM-5.3-Flash`:
+
+```dotenv
+LLM_MODEL=openai/GLM-5.3-Flash
+LLM_API_BASE=https://token-api.fpt.ai/v1
+LLM_API_KEY=replace_with_your_fpt_api_key
+```
+
+Tiền tố `openai/` cho LiteLLM biết cần dùng client tương thích OpenAI; request tới FPT gửi model ID `GLM-5.3-Flash`. Endpoint theo [tài liệu FPT](https://docs.fptcloud.com/docs/fpt-ai-factory/services/serverless-inference/tutorials/call-the-api/). Khởi động lại backend sau khi đổi cấu hình. Các thiết lập khác gồm `LLM_TIMEOUT_SECONDS` mặc định `30`, `LLM_MAX_RETRIES` mặc định `2`, và có thể cấu hình qua `.env`.
+
+LLM-as-judge của pipeline đánh giá dùng bộ biến `JUDGE_PROVIDER`, `JUDGE_BASE_URL`, `JUDGE_MODEL`, `JUDGE_API_KEY` riêng; đổi provider của brief/chat không tự thay cấu hình judge.
 
 ### Ollama fallback tự host
 
@@ -124,7 +134,9 @@ docker compose -f compose.ollama.yml exec ollama ollama pull qwen2.5:3b
 
 `.env.example` cấu hình model fallback là `ollama/qwen2.5:3b` tại `http://localhost:11434`. Backend thử lại bằng Ollama khi provider chính gặp lỗi; fallback có timeout riêng `LLM_FALLBACK_TIMEOUT_SECONDS` (mặc định `120` giây) để chờ model local nạp/chạy inference. Nếu cả hai lỗi, `LLMFailoverError` được ném ra thay vì trả kết quả giả. Đặt `LLM_FALLBACK_MODEL` rỗng hoặc bỏ biến này để tắt fallback. Model được giữ trong volume `ollama_models`; dịch vụ chỉ bind vào loopback máy chủ. Tùy chỉnh `OLLAMA_PORT` nếu cổng mặc định `11434` đã được sử dụng và cập nhật `LLM_FALLBACK_API_BASE` tương ứng.
 
-Mỗi request giới hạn mặc định tối đa `8.000` token đầu vào (`LLM_MAX_INPUT_TOKENS`) và `1.000` token đầu ra (`LLM_MAX_OUTPUT_TOKENS`). Đầu vào được đếm bằng LiteLLM theo model trước khi gửi; request vượt giới hạn bị từ chối. Giới hạn đầu ra được truyền tới provider và không thể bị ghi đè từ tùy chọn từng request.
+Client mặc định giới hạn `8.000` token đầu vào (`LLM_MAX_INPUT_TOKENS`) và `1.000` token đầu ra (`LLM_MAX_OUTPUT_TOKENS`). Mẫu cấu hình FPT đặt ngân sách đầu vào `16.000` token cho tổng hướng dẫn hệ thống, dữ liệu sinh viên, lịch sử chat và câu hỏi hiện tại; chat tự thu gọn ngữ cảnh và bỏ lượt cũ khi cần. Giới hạn này tách biệt với mức tối đa `4.000` ký tự của một câu hỏi. Mẫu dùng giới hạn đầu ra `8.192`, `LLM_REASONING_EFFORT=low` và `LLM_REASONING_TOKEN_RESERVE=4096`: ngân sách chat bằng ngân sách câu trả lời theo intent cộng phần dự phòng reasoning, tối đa bằng giới hạn tổng đã cấu hình. Điều này tránh GLM dùng hết mức 200–800 token trước khi có câu trả lời JSON. Model không cần reasoning có thể bỏ hai biến này để giữ ngân sách nhỏ như trước.
+
+Đầu vào được đếm bằng LiteLLM theo model trước khi gửi; request vượt giới hạn bị từ chối. Giới hạn đầu ra được truyền tới provider. Brief, chat và chốt brief dùng JSON mode; đầu ra bị cắt (`finish_reason=length`) vẫn bị loại, kể cả khi phần còn lại parse được. [Tài liệu GLM](https://docs.z.ai/api-reference/llm/chat-completion) mô tả reasoning effort và JSON mode.
 
 Các bước điều phối trong backend dùng service dùng chung bằng cách import `get_llm_service()` từ `learnguard_backend.services.llm`. Factory khởi tạo cấu hình từ environment ở lần gọi đầu tiên và tái sử dụng một instance trong suốt vòng đời process:
 
@@ -152,3 +164,34 @@ tra đồng thời và lưu dự đoán/nhật ký/trạng thái tóm tắt tron
 Cần `alembic upgrade head` (revision `5c6d7e8f9012`) và các biến `ML_RESCORE_*`.
 Xem [cấu hình, API và cách kiểm thử](docs/PREDICTION_REFRESH.md). Chưa cấu hình
 thì API trả 503; không tự chọn mô hình benchmark hoặc chuyển sang mock.
+
+### Điều khiển demo bằng nút bấm
+
+Trang frontend `/demo-control` bật/tắt lỗi local không cần sửa env hoặc restart mỗi cảnh. Xem [DEMO_CONTROL.md](docs/DEMO_CONTROL.md): admin + loopback, cờ opt-in `DEMO_CONTROL_ENABLED`, tự khôi phục, một worker và HTTP 503 có kiểm soát. Mặc định tắt; không dùng production.
+
+## Trung bình lớp để so sánh hồ sơ
+
+`GET /predictions/{code_module}/{code_presentation}/class-statistics?cutoff_day=27`
+trả trung bình các chỉ số học tập và lượt tương tác theo ngày của toàn bộ sinh viên
+đang đăng ký học tại mốc quan sát. Endpoint dùng cùng xác thực cố vấn như `/predictions`,
+đọc `studentRegistration.csv`, `studentVle.csv`, `assessments.csv`, `studentAssessment.csv`
+từ `OULAD_DATA_DIR` và ghi audit `class_statistics`. Không cần bảng hay migration mới.
+Mỗi chỉ số có `mean`, `sample_size`, `missing_count`; giá trị thiếu không bị coi là 0.
+Xem hợp đồng chi tiết ở `../frontend/docs/API_CONTRACT.md` mục 1.15.
+
+## Thống kê vận hành cho quản trị viên
+
+`GET /admin/statistics` trả số lượt gọi LLM, tỷ lệ thành công, độ trễ trung bình của
+lượt thành công, số brief theo trạng thái và tỷ lệ chấp nhận trên số đã duyệt.
+Số liệu lấy từ DB theo toàn bộ lịch sử; tỷ lệ không có mẫu số là `null`.
+Endpoint chỉ dành cho admin, không cần bảng hoặc migration mới. Xem hợp đồng ở
+`../frontend/docs/API_CONTRACT.md` mục 1.16.
+
+## Sổ hỗ trợ và lịch sử hồ sơ
+
+Sau `alembic upgrade head`, cố vấn dùng `GET`/`POST /predictions/{m}/{p}/{s}/support`
+để lưu trạng thái công việc, hành động đã chọn và ghi chú. `GET /predictions/{m}/{p}/{s}/history`
+gom các mốc dữ liệu, bản tóm tắt, quyết định và hỗ trợ thành dòng thời gian.
+Migration `6d7e8f901234` chỉ thêm hai bảng backend-owned. Ghi chú không được gửi tới LLM;
+mỗi lần ghi có phiên bản kiểm tra xung đột và UUID chống lưu trùng khi retry.
+Xem `../frontend/docs/API_CONTRACT.md` mục 1.17.
