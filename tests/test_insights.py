@@ -18,6 +18,7 @@ from test_advisor_workflow import (
     _today,
 )
 
+from learnguard_backend.api.insights import scored_series
 from learnguard_backend.db.entities import (
     AuditLog,
     Brief,
@@ -88,7 +89,23 @@ class TrajectoryTests(InsightsCase):
         body = self.advisor.get(PATH1 + "/trajectory").json()
         return body["trend"]
 
+    def current_day(self, day):
+        with self.factory.begin() as session:
+            session.get(MLPrediction, K1).cutoff_day = day
+
+    def test_backfilled_future_weeks_are_hidden(self):
+        self.current_day(27)
+        for day, risk in ((13, 0.2), (27, 0.3), (41, 0.9), (55, 0.95)):
+            self.point(K1, day, risk)
+        body = self.advisor.get(PATH1 + "/trajectory").json()
+        self.assertEqual([p["cutoff_day"] for p in body["points"]], [13, 27])
+        self.assertEqual(body["trend"], "rising")
+        with self.factory() as session:
+            self.assertEqual(scored_series(session, {K1}),
+                             {K1: [0.2, 0.3]})
+
     def test_only_stored_points_and_trend_needs_two_scored_points(self):
+        self.current_day(55)
         self.point(K1, 13, 0.4)
         self.point(K1, 41, None, status="insufficient_data")
         response = self.advisor.get(PATH1 + "/trajectory")
@@ -102,6 +119,7 @@ class TrajectoryTests(InsightsCase):
         self.assertEqual(self.audits("trajectory_read"), 1)
 
     def test_rising_flat_falling(self):
+        self.current_day(55)
         self.point(K1, 13, 0.40)
         self.point(K1, 27, 0.45)
         self.assertEqual(self.trend(), "flat")  # exactly 0.05
@@ -111,6 +129,7 @@ class TrajectoryTests(InsightsCase):
         self.assertEqual(self.trend(), "falling")
 
     def test_weekly_points_are_all_returned_and_trend_uses_the_latest_two(self):
+        self.current_day(55)
         days = [13, 27, 34, 41, 48, 55]
         for day, risk in zip(reversed(days), (0.7, 0.5, 0.5, 0.5, 0.5, 0.4)):  # newest first
             self.point(K1, day, risk)

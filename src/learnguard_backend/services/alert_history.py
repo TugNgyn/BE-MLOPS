@@ -76,9 +76,12 @@ def alert_states(session: Session, student_keys: set[str]) -> dict[Key, Alert]:
     if not predictions:
         return {}
     keys = [_key(row) for row in predictions]
+    current_day = {_key(row): row.cutoff_day for row in predictions}
     history: dict[Key, list[MLRiskTrajectory]] = {}
     for row in _rows(session, MLRiskTrajectory, keys):
-        if row.cutoff_day >= BASELINE_CUTOFF and row.status == "scored":
+        # Backfilled rows past the current prediction are future weeks: never visible.
+        if (BASELINE_CUTOFF <= row.cutoff_day <= current_day[_key(row)]
+                and row.status == "scored"):
             history.setdefault(_key(row), []).append(row)
 
     # The latest handling of each enrolment: (time, level at that time or None if unrecorded).

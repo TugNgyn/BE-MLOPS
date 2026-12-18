@@ -187,6 +187,16 @@ def _brief_events(
     return events
 
 
+def _not_future() -> Any:
+    """Exclude trajectory rows past the enrolment's current prediction cutoff (backfilled weeks)."""
+    return exists().where(
+        MLPrediction.code_module == MLRiskTrajectory.code_module,
+        MLPrediction.code_presentation == MLRiskTrajectory.code_presentation,
+        MLPrediction.student_key == MLRiskTrajectory.student_key,
+        MLPrediction.cutoff_day >= MLRiskTrajectory.cutoff_day,
+    )
+
+
 def scored_series(session: Session, keys: set[tuple[str, str, str]]) -> dict[tuple, list[float]]:
     """Scored trajectory points per student, in cutoff order."""
     if len(keys) > QUERY_BATCH_SIZE:
@@ -206,6 +216,7 @@ def scored_series(session: Session, keys: set[tuple[str, str, str]]) -> dict[tup
             ).in_(keys),
             MLRiskTrajectory.status == "scored",
             MLRiskTrajectory.risk_score.is_not(None),
+            _not_future(),
         ).order_by(MLRiskTrajectory.cutoff_day)
     ):
         series.setdefault(
@@ -866,7 +877,7 @@ def register_insights(
                 "model_version": row.model_version,
                 "scored_at": _iso(row.scored_at),
             } for row in session.scalars(
-                select(MLRiskTrajectory).where(*_by_profile(MLRiskTrajectory, key))
+                select(MLRiskTrajectory).where(*_by_profile(MLRiskTrajectory, key), _not_future())
                 .order_by(MLRiskTrajectory.cutoff_day)
             )]
             trend, delta = trend_of(scored_series(session, {key}).get(key, []))
